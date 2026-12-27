@@ -9,12 +9,12 @@ import "sync"
 // avoids colliding with DAP's sentinel 0 ("no children / no reference").
 const DefaultStartHandle = 1000
 
-// Map maps arbitrary values of type T to sequential opaque integer handles.
+// Map maps arbitrary values of type T to monotonically increasing opaque
+// integer handles.
 type Map[T any] struct {
-	mu          sync.RWMutex
-	startHandle int
-	nextHandle  int
-	items       map[int]T
+	mu         sync.RWMutex
+	nextHandle int
+	items      map[int]T
 }
 
 // New creates a Map starting at DefaultStartHandle.
@@ -28,9 +28,8 @@ func NewFrom[T any](start int) *Map[T] {
 		start = DefaultStartHandle
 	}
 	return &Map[T]{
-		startHandle: start,
-		nextHandle:  start,
-		items:       make(map[int]T),
+		nextHandle: start,
+		items:      make(map[int]T),
 	}
 }
 
@@ -70,14 +69,13 @@ func (m *Map[T]) Len() int {
 	return len(m.items)
 }
 
-// Reset clears all stored handles and resets the allocator to the start ID.
-// Debuggers typically call Reset when execution resumes so stale frame/variable
-// references cannot be reused across stops.
+// Reset clears all stored handles while keeping the ID allocator monotonic so
+// stale handle IDs retained from a previous stop can never alias newly
+// allocated values.
 func (m *Map[T]) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.nextHandle = m.startHandle
 	m.items = make(map[int]T)
 }
 

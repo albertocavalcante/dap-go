@@ -10,10 +10,15 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/albertocavalcante/dap-go/server"
 	"github.com/google/go-dap"
 )
+
+// DefaultTimeout bounds individual Read/Write operations on connections that
+// support deadlines so deadlocked tests fail promptly with a clear message.
+const DefaultTimeout = 10 * time.Second
 
 // Client is a synchronous DAP test client speaking over a connection or pipe.
 type Client struct {
@@ -21,14 +26,16 @@ type Client struct {
 	reader        *bufio.Reader
 	seq           int
 	lastServerSeq int
+	timeout       time.Duration
 }
 
 // NewClient wraps an existing ReadWriteCloser (e.g. net.Conn or net.Pipe).
 func NewClient(conn io.ReadWriteCloser) *Client {
 	return &Client{
-		conn:   conn,
-		reader: bufio.NewReader(conn),
-		seq:    1,
+		conn:    conn,
+		reader:  bufio.NewReader(conn),
+		seq:     1,
+		timeout: DefaultTimeout,
 	}
 }
 
@@ -74,9 +81,19 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
+func (c *Client) applyDeadline() {
+	if c.timeout <= 0 {
+		return
+	}
+	if d, ok := c.conn.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(time.Now().Add(c.timeout))
+	}
+}
+
 // Send stamps Type="request" and a monotonic Seq on req and writes it.
 func (c *Client) Send(t *testing.T, req dap.RequestMessage) int {
 	t.Helper()
+	c.applyDeadline()
 	r := req.GetRequest()
 	r.Type = "request"
 	r.Seq = c.seq
@@ -87,9 +104,10 @@ func (c *Client) Send(t *testing.T, req dap.RequestMessage) int {
 	return r.Seq
 }
 
-// ReadMessage reads the next DAP message and checks seq invariants.
+// ReadMessage reads the next DAP message and checks monotonic server seq invariants.
 func (c *Client) ReadMessage(t *testing.T) dap.Message {
 	t.Helper()
+	c.applyDeadline()
 	msg, err := dap.ReadProtocolMessage(c.reader)
 	if err != nil {
 		t.Fatalf("daptest.ReadMessage: %v", err)
@@ -104,10 +122,26 @@ func (c *Client) ReadMessage(t *testing.T) dap.Message {
 	return msg
 }
 
-// Initialize sends an initialize request and returns the InitializeResponse.
+func expectSuccessResponse[T dap.ResponseMessage](t *testing.T, c *Client, reqSeq int, command string) T {
+	t.Helper()
+	resp := ExpectType[T](t, c)
+	base := resp.GetResponse()
+	if base.RequestSeq != reqSeq {
+		t.Fatalf("daptest: %s response RequestSeq = %d, want %d", command, base.RequestSeq, reqSeq)
+	}
+	if base.Command != command {
+		t.Fatalf("daptest: response Command = %q, want %q", base.Command, command)
+	}
+	if !base.Success {
+		t.Fatalf("daptest: %s response Success = false (message=%q)", command, base.Message)
+	}
+	return resp
+}
+
+// Initialize sends an initialize request and returns the correlated InitializeResponse.
 func (c *Client) Initialize(t *testing.T) *dap.InitializeResponse {
 	t.Helper()
-	c.Send(t, &dap.InitializeRequest{
+	seq := c.Send(t, &dap.InitializeRequest{
 		Request: dap.Request{Command: "initialize"},
 		Arguments: dap.InitializeRequestArguments{
 			AdapterID:       "daptest",
@@ -116,7 +150,7 @@ func (c *Client) Initialize(t *testing.T) *dap.InitializeResponse {
 			PathFormat:      "path",
 		},
 	})
-	return ExpectType[*dap.InitializeResponse](t, c)
+	return expectSuccessResponse[*dap.InitializeResponse](t, c, seq, "initialize")
 }
 
 // Launch sends a launch request with raw JSON arguments map.
@@ -126,66 +160,66 @@ func (c *Client) Launch(t *testing.T, args map[string]any) *dap.LaunchResponse {
 	if err != nil {
 		t.Fatalf("marshal launch args: %v", err)
 	}
-	c.Send(t, &dap.LaunchRequest{
+	seq := c.Send(t, &dap.LaunchRequest{
 		Request:   dap.Request{Command: "launch"},
 		Arguments: raw,
 	})
-	return ExpectType[*dap.LaunchResponse](t, c)
+	return expectSuccessResponse[*dap.LaunchResponse](t, c, seq, "launch")
 }
 
 // ConfigurationDone sends a configurationDone request.
 func (c *Client) ConfigurationDone(t *testing.T) *dap.ConfigurationDoneResponse {
 	t.Helper()
-	c.Send(t, &dap.ConfigurationDoneRequest{
+	seq := c.Send(t, &dap.ConfigurationDoneRequest{
 		Request: dap.Request{Command: "configurationDone"},
 	})
-	return ExpectType[*dap.ConfigurationDoneResponse](t, c)
+	return expectSuccessResponse[*dap.ConfigurationDoneResponse](t, c, seq, "configurationDone")
 }
 
 // SetBreakpoints sends a setBreakpoints request for sourcePath.
 func (c *Client) SetBreakpoints(t *testing.T, sourcePath string, bps ...dap.SourceBreakpoint) *dap.SetBreakpointsResponse {
 	t.Helper()
-	c.Send(t, &dap.SetBreakpointsRequest{
+	seq := c.Send(t, &dap.SetBreakpointsRequest{
 		Request: dap.Request{Command: "setBreakpoints"},
 		Arguments: dap.SetBreakpointsArguments{
 			Source:      dap.Source{Path: sourcePath},
 			Breakpoints: bps,
 		},
 	})
-	return ExpectType[*dap.SetBreakpointsResponse](t, c)
+	return expectSuccessResponse[*dap.SetBreakpointsResponse](t, c, seq, "setBreakpoints")
 }
 
 // Threads sends a threads request.
 func (c *Client) Threads(t *testing.T) *dap.ThreadsResponse {
 	t.Helper()
-	c.Send(t, &dap.ThreadsRequest{Request: dap.Request{Command: "threads"}})
-	return ExpectType[*dap.ThreadsResponse](t, c)
+	seq := c.Send(t, &dap.ThreadsRequest{Request: dap.Request{Command: "threads"}})
+	return expectSuccessResponse[*dap.ThreadsResponse](t, c, seq, "threads")
 }
 
 // StackTrace sends a stackTrace request for threadID.
 func (c *Client) StackTrace(t *testing.T, threadID int) *dap.StackTraceResponse {
 	t.Helper()
-	c.Send(t, &dap.StackTraceRequest{
+	seq := c.Send(t, &dap.StackTraceRequest{
 		Request:   dap.Request{Command: "stackTrace"},
 		Arguments: dap.StackTraceArguments{ThreadId: threadID},
 	})
-	return ExpectType[*dap.StackTraceResponse](t, c)
+	return expectSuccessResponse[*dap.StackTraceResponse](t, c, seq, "stackTrace")
 }
 
 // Scopes sends a scopes request for frameID.
 func (c *Client) Scopes(t *testing.T, frameID int) *dap.ScopesResponse {
 	t.Helper()
-	c.Send(t, &dap.ScopesRequest{
+	seq := c.Send(t, &dap.ScopesRequest{
 		Request:   dap.Request{Command: "scopes"},
 		Arguments: dap.ScopesArguments{FrameId: frameID},
 	})
-	return ExpectType[*dap.ScopesResponse](t, c)
+	return expectSuccessResponse[*dap.ScopesResponse](t, c, seq, "scopes")
 }
 
 // Variables sends a variables request for ref with optional paging.
 func (c *Client) Variables(t *testing.T, ref, start, count int) *dap.VariablesResponse {
 	t.Helper()
-	c.Send(t, &dap.VariablesRequest{
+	seq := c.Send(t, &dap.VariablesRequest{
 		Request: dap.Request{Command: "variables"},
 		Arguments: dap.VariablesArguments{
 			VariablesReference: ref,
@@ -193,13 +227,13 @@ func (c *Client) Variables(t *testing.T, ref, start, count int) *dap.VariablesRe
 			Count:              count,
 		},
 	})
-	return ExpectType[*dap.VariablesResponse](t, c)
+	return expectSuccessResponse[*dap.VariablesResponse](t, c, seq, "variables")
 }
 
-// Evaluate sends an evaluate request and expects a successful EvaluateResponse.
+// Evaluate sends an evaluate request and expects a successful correlated EvaluateResponse.
 func (c *Client) Evaluate(t *testing.T, expr string, frameID int, evalContext string) *dap.EvaluateResponse {
 	t.Helper()
-	c.Send(t, &dap.EvaluateRequest{
+	seq := c.Send(t, &dap.EvaluateRequest{
 		Request: dap.Request{Command: "evaluate"},
 		Arguments: dap.EvaluateArguments{
 			Expression: expr,
@@ -207,13 +241,13 @@ func (c *Client) Evaluate(t *testing.T, expr string, frameID int, evalContext st
 			Context:    evalContext,
 		},
 	})
-	return ExpectType[*dap.EvaluateResponse](t, c)
+	return expectSuccessResponse[*dap.EvaluateResponse](t, c, seq, "evaluate")
 }
 
-// EvaluateError sends an evaluate request and expects an ErrorResponse with wantShowUser.
+// EvaluateError sends an evaluate request and expects a correlated ErrorResponse with wantShowUser.
 func (c *Client) EvaluateError(t *testing.T, expr string, frameID int, evalContext string, wantShowUser bool) *dap.ErrorResponse {
 	t.Helper()
-	c.Send(t, &dap.EvaluateRequest{
+	seq := c.Send(t, &dap.EvaluateRequest{
 		Request: dap.Request{Command: "evaluate"},
 		Arguments: dap.EvaluateArguments{
 			Expression: expr,
@@ -221,67 +255,67 @@ func (c *Client) EvaluateError(t *testing.T, expr string, frameID int, evalConte
 			Context:    evalContext,
 		},
 	})
-	return c.ExpectError(t, wantShowUser)
+	return c.ExpectErrorFor(t, seq, "evaluate", wantShowUser)
 }
 
 // Continue sends a continue request for threadID.
 func (c *Client) Continue(t *testing.T, threadID int) *dap.ContinueResponse {
 	t.Helper()
-	c.Send(t, &dap.ContinueRequest{
+	seq := c.Send(t, &dap.ContinueRequest{
 		Request:   dap.Request{Command: "continue"},
 		Arguments: dap.ContinueArguments{ThreadId: threadID},
 	})
-	return ExpectType[*dap.ContinueResponse](t, c)
+	return expectSuccessResponse[*dap.ContinueResponse](t, c, seq, "continue")
 }
 
 // Next sends a next (step over) request for threadID.
 func (c *Client) Next(t *testing.T, threadID int) *dap.NextResponse {
 	t.Helper()
-	c.Send(t, &dap.NextRequest{
+	seq := c.Send(t, &dap.NextRequest{
 		Request:   dap.Request{Command: "next"},
 		Arguments: dap.NextArguments{ThreadId: threadID},
 	})
-	return ExpectType[*dap.NextResponse](t, c)
+	return expectSuccessResponse[*dap.NextResponse](t, c, seq, "next")
 }
 
 // StepIn sends a stepIn request for threadID.
 func (c *Client) StepIn(t *testing.T, threadID int) *dap.StepInResponse {
 	t.Helper()
-	c.Send(t, &dap.StepInRequest{
+	seq := c.Send(t, &dap.StepInRequest{
 		Request:   dap.Request{Command: "stepIn"},
 		Arguments: dap.StepInArguments{ThreadId: threadID},
 	})
-	return ExpectType[*dap.StepInResponse](t, c)
+	return expectSuccessResponse[*dap.StepInResponse](t, c, seq, "stepIn")
 }
 
 // StepOut sends a stepOut request for threadID.
 func (c *Client) StepOut(t *testing.T, threadID int) *dap.StepOutResponse {
 	t.Helper()
-	c.Send(t, &dap.StepOutRequest{
+	seq := c.Send(t, &dap.StepOutRequest{
 		Request:   dap.Request{Command: "stepOut"},
 		Arguments: dap.StepOutArguments{ThreadId: threadID},
 	})
-	return ExpectType[*dap.StepOutResponse](t, c)
+	return expectSuccessResponse[*dap.StepOutResponse](t, c, seq, "stepOut")
 }
 
 // Source sends a source request for a virtual sourceReference.
 func (c *Client) Source(t *testing.T, sourceRef int) *dap.SourceResponse {
 	t.Helper()
-	c.Send(t, &dap.SourceRequest{
+	seq := c.Send(t, &dap.SourceRequest{
 		Request:   dap.Request{Command: "source"},
 		Arguments: dap.SourceArguments{SourceReference: sourceRef},
 	})
-	return ExpectType[*dap.SourceResponse](t, c)
+	return expectSuccessResponse[*dap.SourceResponse](t, c, seq, "source")
 }
 
 // Disconnect sends a disconnect request.
 func (c *Client) Disconnect(t *testing.T, terminateDebuggee bool) *dap.DisconnectResponse {
 	t.Helper()
-	c.Send(t, &dap.DisconnectRequest{
+	seq := c.Send(t, &dap.DisconnectRequest{
 		Request:   dap.Request{Command: "disconnect"},
 		Arguments: &dap.DisconnectArguments{TerminateDebuggee: terminateDebuggee},
 	})
-	return ExpectType[*dap.DisconnectResponse](t, c)
+	return expectSuccessResponse[*dap.DisconnectResponse](t, c, seq, "disconnect")
 }
 
 // ExpectType reads the next message and asserts that it has concrete type T.
@@ -330,12 +364,28 @@ func (c *Client) ExpectTerminated(t *testing.T) *dap.TerminatedEvent {
 func (c *Client) ExpectError(t *testing.T, wantShowUser bool) *dap.ErrorResponse {
 	t.Helper()
 	er := ExpectType[*dap.ErrorResponse](t, c)
+	if er.Success {
+		t.Fatalf("daptest: ErrorResponse Success = true: %#v", er)
+	}
 	if er.Body.Error == nil {
 		t.Fatalf("daptest: ErrorResponse missing Body.Error: %#v", er)
 	}
 	if er.Body.Error.ShowUser != wantShowUser {
 		t.Fatalf("daptest: ErrorResponse ShowUser = %v, want %v (msg=%q)",
-			er.Body.Error.ShowUser, wantShowUser, er.Body.Error.Format)
+			er.Body.Error.ShowUser, wantShowUser, er.Message)
+	}
+	return er
+}
+
+// ExpectErrorFor reads an ErrorResponse and asserts RequestSeq, Command, Success=false, and ShowUser.
+func (c *Client) ExpectErrorFor(t *testing.T, reqSeq int, command string, wantShowUser bool) *dap.ErrorResponse {
+	t.Helper()
+	er := c.ExpectError(t, wantShowUser)
+	if er.RequestSeq != reqSeq {
+		t.Fatalf("daptest: ErrorResponse RequestSeq = %d, want %d", er.RequestSeq, reqSeq)
+	}
+	if er.Command != command {
+		t.Fatalf("daptest: ErrorResponse Command = %q, want %q", er.Command, command)
 	}
 	return er
 }

@@ -1,10 +1,10 @@
 // Package pathmap implements bi-directional client <-> server source path
 // substitution for Debug Adapter Protocol (DAP) sessions (analogous to Delve's
-// substitutePath rules).
+// substitutePath rules), supporting both POSIX and Windows path styles.
 package pathmap
 
 import (
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -17,7 +17,8 @@ type Rule struct {
 }
 
 // Mapper translates source paths between DAP client and debuggee server
-// path spaces. It is safe for concurrent use.
+// path spaces. It is safe for concurrent use. Unmatched paths (including
+// URI-style paths such as file:///...) are returned byte-for-byte unchanged.
 type Mapper struct {
 	mu    sync.RWMutex
 	rules []Rule
@@ -34,8 +35,8 @@ func New(rules ...Rule) *Mapper {
 
 // Add appends or updates a client -> server prefix rule.
 func (m *Mapper) Add(clientPrefix, serverPrefix string) {
-	c := cleanPrefix(clientPrefix)
-	s := cleanPrefix(serverPrefix)
+	c := cleanRulePrefix(clientPrefix)
+	s := cleanRulePrefix(serverPrefix)
 	if c == "" || s == "" {
 		return
 	}
@@ -54,7 +55,7 @@ func (m *Mapper) Add(clientPrefix, serverPrefix string) {
 
 // Remove deletes the rule matching clientPrefix. It reports whether a rule was removed.
 func (m *Mapper) Remove(clientPrefix string) bool {
-	c := cleanPrefix(clientPrefix)
+	c := cleanRulePrefix(clientPrefix)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -87,61 +88,137 @@ func (m *Mapper) Rules() []Rule {
 }
 
 // ToServer translates a client-side file path into the server's path space.
+// Unmatched inputs are returned unchanged.
 func (m *Mapper) ToServer(clientPath string) string {
 	if clientPath == "" {
 		return ""
 	}
-	cleaned := filepath.Clean(clientPath)
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	for _, r := range m.rules {
-		if mapped, ok := replacePrefix(cleaned, r.Client, r.Server); ok {
+		if mapped, ok := replacePrefix(clientPath, r.Client, r.Server); ok {
 			return mapped
 		}
 	}
-	return cleaned
+	return clientPath
 }
 
 // ToClient translates a server-side file path into the client's path space.
+// Unmatched inputs are returned unchanged.
 func (m *Mapper) ToClient(serverPath string) string {
 	if serverPath == "" {
 		return ""
 	}
-	cleaned := filepath.Clean(serverPath)
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	for _, r := range m.rules {
-		if mapped, ok := replacePrefix(cleaned, r.Server, r.Client); ok {
+		if mapped, ok := replacePrefix(serverPath, r.Server, r.Client); ok {
 			return mapped
 		}
 	}
-	return cleaned
+	return serverPath
 }
 
-func cleanPrefix(p string) string {
+func isWindowsStyle(p string) bool {
+	if strings.ContainsRune(p, '\\') {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'))
+}
+
+func cleanRulePrefix(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	return filepath.Clean(p)
+	if isWindowsStyle(p) {
+		slash := strings.ReplaceAll(p, "\\", "/")
+		cleaned := cleanSlashPath(slash)
+		return strings.ReplaceAll(cleaned, "/", "\\")
+	}
+	return cleanSlashPath(p)
 }
 
-func replacePrefix(p, from, to string) (string, bool) {
-	if p == from {
-		return to, true
+func cleanSlashPath(p string) string {
+	cleaned := path.Clean(p)
+	// Preserve drive-letter root such as "C:/" when path.Clean strips trailing slash.
+	if len(cleaned) == 2 && cleaned[1] == ':' && strings.HasSuffix(p, "/") {
+		return cleaned + "/"
 	}
-	sep := string(filepath.Separator)
-	prefix := from
-	if !strings.HasSuffix(prefix, sep) {
-		prefix += sep
+	return cleaned
+}
+
+func replacePrefix(input, from, to string) (string, bool) {
+	srcWin := isWindowsStyle(from)
+	dstWin := isWindowsStyle(to)
+
+	normInput := input
+	normFrom := from
+	if srcWin {
+		normInput = cleanSlashPath(strings.ReplaceAll(normInput, "\\", "/"))
+		normFrom = cleanSlashPath(strings.ReplaceAll(normFrom, "\\", "/"))
+	} else {
+		// Reject URI inputs such as file:///... when matching plain POSIX prefixes.
+		if strings.Contains(normInput, "://") {
+			return input, false
+		}
+		normInput = cleanSlashPath(normInput)
+		normFrom = cleanSlashPath(normFrom)
 	}
-	if strings.HasPrefix(p, prefix) {
-		rel := strings.TrimPrefix(p, prefix)
-		return filepath.Join(to, rel), true
+
+	var (
+		rel     string
+		matched bool
+	)
+	if equalPrefix(normInput, normFrom, srcWin) {
+		matched = true
+	} else {
+		prefix := normFrom
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if hasPrefix(normInput, prefix, srcWin) {
+			rel = normInput[len(prefix):]
+			matched = true
+		}
 	}
-	return p, false
+	if !matched {
+		return input, false
+	}
+
+	normTo := strings.ReplaceAll(to, "\\", "/")
+	var joined string
+	switch {
+	case rel == "":
+		joined = normTo
+	case strings.HasSuffix(normTo, "/"):
+		joined = normTo + rel
+	default:
+		joined = normTo + "/" + rel
+	}
+	if dstWin {
+		return strings.ReplaceAll(joined, "/", "\\"), true
+	}
+	return joined, true
+}
+
+func equalPrefix(a, b string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func hasPrefix(s, prefix string, caseInsensitive bool) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	if caseInsensitive {
+		return strings.EqualFold(s[:len(prefix)], prefix)
+	}
+	return s[:len(prefix)] == prefix
 }

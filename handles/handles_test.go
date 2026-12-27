@@ -33,8 +33,16 @@ func TestMapLifecycle(t *testing.T) {
 	if m.Len() != 0 {
 		t.Fatalf("Len() after Reset = %d, want 0", m.Len())
 	}
-	if id3 := m.Create("fresh"); id3 != handles.DefaultStartHandle {
-		t.Fatalf("first ID after Reset = %d, want %d", id3, handles.DefaultStartHandle)
+	// Monotonic allocator: stale IDs from before Reset must never alias new entries.
+	id3 := m.Create("fresh")
+	if id3 <= id2 {
+		t.Fatalf("ID after Reset = %d, want > %d", id3, id2)
+	}
+	if _, ok := m.Get(id1); ok {
+		t.Fatalf("stale handle %d resolved after Reset", id1)
+	}
+	if _, ok := m.Get(id2); ok {
+		t.Fatalf("stale handle %d resolved after Reset", id2)
 	}
 }
 

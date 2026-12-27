@@ -35,6 +35,13 @@ type Handler interface {
 	Terminate(ctx context.Context, sess *Session, req *dap.TerminateRequest) (*dap.TerminateResponse, error)
 }
 
+// FallbackHandler may optionally be implemented by a Handler to accept DAP
+// requests beyond the typed Handler methods (such as completions, restart,
+// cancel, or exceptionInfo).
+type FallbackHandler interface {
+	HandleRequest(ctx context.Context, sess *Session, req dap.RequestMessage) (dap.ResponseMessage, error)
+}
+
 // UnimplementedHandler returns MethodNotSupported for every request except
 // Disconnect (which succeeds cleanly by default). Embed it in concrete handlers
 // for forward compatibility.
@@ -170,6 +177,9 @@ func Dispatch(ctx context.Context, sess *Session, h Handler, msg dap.RequestMess
 	case *dap.TerminateRequest:
 		return h.Terminate(ctx, sess, req)
 	default:
+		if fb, ok := h.(FallbackHandler); ok {
+			return fb.HandleRequest(ctx, sess, msg)
+		}
 		return nil, MethodNotSupported(msg.GetRequest().Command)
 	}
 }

@@ -27,6 +27,31 @@ func TestMapperRoundTrip(t *testing.T) {
 	if unmatched != "/Users/dev/repo2/file.star" {
 		t.Fatalf("segment boundary broken: got %q", unmatched)
 	}
+
+	// Unmatched URI paths must be preserved byte-for-byte.
+	const uri = "file:///Users/dev/other/a.star"
+	if got := m.ToServer(uri); got != uri {
+		t.Fatalf("ToServer corrupted URI: got %q, want %q", got, uri)
+	}
+	if got := m.ToClient(uri); got != uri {
+		t.Fatalf("ToClient corrupted URI: got %q, want %q", got, uri)
+	}
+}
+
+func TestMapperCrossPlatform(t *testing.T) {
+	m := pathmap.New(
+		pathmap.Rule{Client: `C:\src\repo`, Server: "/workspace"},
+	)
+
+	if got := m.ToServer(`C:\src\repo\pkg\defs.bzl`); got != "/workspace/pkg/defs.bzl" {
+		t.Fatalf("Win->POSIX = %q, want /workspace/pkg/defs.bzl", got)
+	}
+	if got := m.ToClient("/workspace/pkg/defs.bzl"); got != `C:\src\repo\pkg\defs.bzl` {
+		t.Fatalf("POSIX->Win = %q, want C:\\src\\repo\\pkg\\defs.bzl", got)
+	}
+	if got := m.ToServer(`C:\src\repo2\defs.bzl`); got != `C:\src\repo2\defs.bzl` {
+		t.Fatalf("Win segment boundary broken: got %q", got)
+	}
 }
 
 func TestMapperMutate(t *testing.T) {

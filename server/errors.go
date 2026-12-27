@@ -46,8 +46,14 @@ func MethodNotSupported(command string) *Error {
 }
 
 // ToErrorResponse converts any Go error into a well-formed DAP ErrorResponse.
+// Error text is passed via Variables["message"] with Format "{message}" so
+// literal braces in error strings are never altered by DAP template expansion.
 func ToErrorResponse(req dap.RequestMessage, err error) *dap.ErrorResponse {
 	r := req.GetRequest()
+	return newErrorResponse(r.Seq, r.Command, err)
+}
+
+func newErrorResponse(requestSeq int, command string, err error) *dap.ErrorResponse {
 	var dapErr *Error
 	if !errors.As(err, &dapErr) {
 		dapErr = UserError(ErrInternal, err.Error())
@@ -56,16 +62,17 @@ func ToErrorResponse(req dap.RequestMessage, err error) *dap.ErrorResponse {
 	return &dap.ErrorResponse{
 		Response: dap.Response{
 			ProtocolMessage: dap.ProtocolMessage{Type: "response"},
-			RequestSeq:      r.Seq,
+			RequestSeq:      requestSeq,
 			Success:         false,
-			Command:         r.Command,
+			Command:         command,
 			Message:         dapErr.Message,
 		},
 		Body: dap.ErrorResponseBody{
 			Error: &dap.ErrorMessage{
-				Id:       dapErr.ID,
-				Format:   dapErr.Message,
-				ShowUser: dapErr.ShowUser,
+				Id:        dapErr.ID,
+				Format:    "{message}",
+				Variables: map[string]string{"message": dapErr.Message},
+				ShowUser:  dapErr.ShowUser,
 			},
 		},
 	}
