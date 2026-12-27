@@ -45,7 +45,8 @@ func (m *Mapper) Add(clientPrefix, serverPrefix string) {
 	defer m.mu.Unlock()
 
 	for i := range m.rules {
-		if m.rules[i].Client == c {
+		if equalPrefix(m.rules[i].Client, c, isWindowsStyle(c)) {
+			m.rules[i].Client = c
 			m.rules[i].Server = s
 			return
 		}
@@ -61,7 +62,7 @@ func (m *Mapper) Remove(clientPrefix string) bool {
 	defer m.mu.Unlock()
 
 	for i := range m.rules {
-		if m.rules[i].Client == c {
+		if equalPrefix(m.rules[i].Client, c, isWindowsStyle(c)) {
 			m.rules = slices.Delete(m.rules, i, i+1)
 			return true
 		}
@@ -144,6 +145,12 @@ func cleanRulePrefix(p string) string {
 }
 
 func cleanSlashPath(p string) string {
+	// Preserve leading UNC double-slash (//host/share/...) which path.Clean collapses.
+	isUNC := strings.HasPrefix(p, "//") && !strings.HasPrefix(p, "///")
+	if isUNC {
+		cleaned := path.Clean(p[1:])
+		return "/" + cleaned
+	}
 	cleaned := path.Clean(p)
 	// Preserve drive-letter root such as "C:/" when path.Clean strips trailing slash.
 	if len(cleaned) == 2 && cleaned[1] == ':' && strings.HasSuffix(p, "/") {

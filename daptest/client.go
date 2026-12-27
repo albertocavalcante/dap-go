@@ -68,8 +68,13 @@ func StartPipe(t *testing.T, h server.Handler) *Client {
 		cancel()
 		_ = clientConn.Close()
 		_ = serverConn.Close()
-		if err := <-done; err != nil {
-			t.Errorf("dap server exited with error: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("dap server exited with error: %v", err)
+			}
+		case <-time.After(DefaultTimeout):
+			t.Errorf("dap server did not exit within %v during cleanup", DefaultTimeout)
 		}
 	})
 

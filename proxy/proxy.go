@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,12 @@ const (
 	maxFrameBytes        = 16 * 1024 * 1024
 	maxStartupQueueDepth = 256
 	pumpGoroutineCount   = 2
+	dapTypeRequest       = "request"
 )
+
+// ErrStartupQueueFull is returned by SendClientEvent when the pre-initialize
+// buffer exceeds its capacity.
+var ErrStartupQueueFull = errors.New("proxy startup event queue is full")
 
 // Bridge forwards raw DAP JSON frames between a client and a backend without
 // dropping unknown commands, custom events, or extension fields.
@@ -35,7 +41,9 @@ type Bridge struct {
 	seq          int
 	initialized  bool
 	startupQueue [][]byte
-	reverseReqs  map[int]int // rewritten client-facing seq -> original backend seq
+
+	reverseMu   sync.Mutex
+	reverseReqs map[int]int // rewritten client-facing seq -> original backend seq
 }
 
 // New creates a Bridge writing to clientW and backendW.
@@ -62,9 +70,10 @@ func (b *Bridge) SendClientEvent(ev dap.EventMessage) error {
 	defer b.clientMu.Unlock()
 
 	if !b.initialized {
-		if len(b.startupQueue) < maxStartupQueueDepth {
-			b.startupQueue = append(b.startupQueue, raw)
+		if len(b.startupQueue) >= maxStartupQueueDepth {
+			return ErrStartupQueueFull
 		}
+		b.startupQueue = append(b.startupQueue, raw)
 		return nil
 	}
 	return b.writeClientRawLocked(raw)
@@ -88,28 +97,34 @@ func (b *Bridge) RunConns(ctx context.Context, client, backend io.ReadWriteClose
 	return b.runWithCloser(ctx, client, backend, func() {
 		_ = client.Close()
 		_ = backend.Close()
-	})
+	}, true)
 }
 
 // Run pumps DAP messages in both directions until either side hits EOF, an
-// error occurs, or ctx is canceled. If clientR or backendR implements
-// io.Closer, Run closes both on teardown and waits for both pumps to exit.
+// error occurs, or ctx is canceled. Closable endpoints are closed on teardown;
+// if either reader is not an io.Closer, Run returns promptly without waiting
+// for an uninterruptible read.
 func (b *Bridge) Run(ctx context.Context, clientR, backendR io.Reader) error {
-	closeBoth := func() {
-		if c, ok := clientR.(io.Closer); ok {
-			_ = c.Close()
-		}
-		if c, ok := backendR.(io.Closer); ok {
-			_ = c.Close()
+	_, cClose := clientR.(io.Closer)
+	_, bClose := backendR.(io.Closer)
+	closeAll := func() {
+		for _, v := range []any{clientR, backendR, b.clientW, b.backendW} {
+			if c, ok := v.(io.Closer); ok {
+				_ = c.Close()
+			}
 		}
 	}
-	return b.runWithCloser(ctx, clientR, backendR, closeBoth)
+	return b.runWithCloser(ctx, clientR, backendR, closeAll, cClose && bClose)
 }
 
-func (b *Bridge) runWithCloser(ctx context.Context, clientR, backendR io.Reader, closeBoth func()) error {
+func (b *Bridge) runWithCloser(ctx context.Context, clientR, backendR io.Reader, closeBoth func(), joinBoth bool) error {
 	var closeOnce sync.Once
+	shutdownCh := make(chan struct{})
 	shutdown := func() {
-		closeOnce.Do(closeBoth)
+		closeOnce.Do(func() {
+			close(shutdownCh)
+			closeBoth()
+		})
 	}
 
 	stopCancel := context.AfterFunc(ctx, shutdown)
@@ -122,6 +137,11 @@ func (b *Bridge) runWithCloser(ctx context.Context, clientR, backendR io.Reader,
 		recordError = func(err error) {
 			if err == nil || isBenignClose(err) {
 				return
+			}
+			select {
+			case <-shutdownCh:
+				return
+			default:
 			}
 			firstErrMu.Lock()
 			if firstErr == nil {
@@ -145,15 +165,25 @@ func (b *Bridge) runWithCloser(ctx context.Context, clientR, backendR io.Reader,
 		shutdown()
 	}()
 
-	wg.Wait()
+	if joinBoth {
+		wg.Wait()
+	} else {
+		<-shutdownCh
+	}
+
+	b.reverseMu.Lock()
+	clear(b.reverseReqs)
+	b.reverseMu.Unlock()
 
 	b.clientMu.Lock()
-	clear(b.reverseReqs)
 	b.startupQueue = nil
 	b.clientMu.Unlock()
 
-	if firstErr != nil {
-		return firstErr
+	firstErrMu.Lock()
+	err := firstErr
+	firstErrMu.Unlock()
+	if err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -211,18 +241,30 @@ func (b *Bridge) forwardBackendFrame(raw []byte) error {
 	newSeq := b.seq
 	fields["seq"] = json.RawMessage(strconv.Itoa(newSeq))
 
-	// Record backend reverse-request seq so client replies translate request_seq back.
-	if msgType == "request" && origSeq > 0 {
+	// Record backend reverse-request seq under reverseMu (independent of client I/O)
+	// so client replies can translate request_seq even if a later client write stalls.
+	isReverseReq := msgType == dapTypeRequest && origSeq > 0
+	if isReverseReq {
+		b.reverseMu.Lock()
 		b.reverseReqs[newSeq] = origSeq
+		b.reverseMu.Unlock()
 	}
 
 	out, err := json.Marshal(fields)
 	if err != nil {
-		delete(b.reverseReqs, newSeq)
+		if isReverseReq {
+			b.reverseMu.Lock()
+			delete(b.reverseReqs, newSeq)
+			b.reverseMu.Unlock()
+		}
 		return err
 	}
 	if err := writeRawFrame(b.clientW, out); err != nil {
-		delete(b.reverseReqs, newSeq)
+		if isReverseReq {
+			b.reverseMu.Lock()
+			delete(b.reverseReqs, newSeq)
+			b.reverseMu.Unlock()
+		}
 		return err
 	}
 
@@ -252,12 +294,12 @@ func (b *Bridge) translateClientFrame(raw []byte) ([]byte, error) {
 		return raw, nil
 	}
 
-	b.clientMu.Lock()
+	b.reverseMu.Lock()
 	origSeq, ok := b.reverseReqs[reqSeq]
 	if ok {
 		delete(b.reverseReqs, reqSeq)
 	}
-	b.clientMu.Unlock()
+	b.reverseMu.Unlock()
 
 	if !ok {
 		return raw, nil
@@ -299,7 +341,8 @@ func parseJSONInt(raw json.RawMessage) int {
 func isBenignClose(err error) bool {
 	return errors.Is(err, io.EOF) ||
 		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, io.ErrClosedPipe)
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed)
 }
 
 func readRawFrame(r *bufio.Reader) ([]byte, error) {

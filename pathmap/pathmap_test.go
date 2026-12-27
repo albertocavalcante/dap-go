@@ -52,6 +52,20 @@ func TestMapperCrossPlatform(t *testing.T) {
 	if got := m.ToServer(`C:\src\repo2\defs.bzl`); got != `C:\src\repo2\defs.bzl` {
 		t.Fatalf("Win segment boundary broken: got %q", got)
 	}
+
+	// Case-insensitive Windows rule update & UNC root preservation.
+	m.Add(`c:\src\repo`, "/workspace2")
+	if len(m.Rules()) != 1 || m.ToServer(`C:\src\repo\a.star`) != "/workspace2/a.star" {
+		t.Fatalf("expected case-insensitive Windows update, got rules=%+v", m.Rules())
+	}
+
+	unc := pathmap.New(pathmap.Rule{Client: `\\host\share\repo`, Server: "/work"})
+	if got := unc.ToServer(`\\host\share\repo\a.star`); got != "/work/a.star" {
+		t.Fatalf("UNC ToServer = %q", got)
+	}
+	if got := unc.ToClient("/work/a.star"); got != `\\host\share\repo\a.star` {
+		t.Fatalf("UNC ToClient = %q", got)
+	}
 }
 
 func TestMapperMutate(t *testing.T) {

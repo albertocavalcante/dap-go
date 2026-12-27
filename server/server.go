@@ -285,6 +285,9 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 			frame = f
 		}
 
+		if ctx.Err() != nil || sess.isClosed() {
+			return nil
+		}
 		if frame.err != nil {
 			if isExpectedShutdownErr(ctx, sess, frame.err) {
 				return nil
@@ -379,6 +382,7 @@ func isExpectedShutdownErr(ctx context.Context, sess *Session, err error) bool {
 	return errors.Is(err, io.EOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) ||
 		ctx.Err() != nil ||
 		sess.isClosed()
 }

@@ -2,8 +2,10 @@ package proxy_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -205,5 +207,51 @@ func TestBridgeReverseRequestCorrelationAndCustomEvents(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not exit cleanly")
+	}
+}
+
+func TestBridgeStartupQueueFull(t *testing.T) {
+	b := proxy.New(&bytes.Buffer{}, &bytes.Buffer{})
+	var gotErr error
+	for i := range 300 {
+		err := b.SendClientOutput("console", fmt.Sprintf("line %d\n", i))
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if !errors.Is(gotErr, proxy.ErrStartupQueueFull) {
+		t.Fatalf("expected ErrStartupQueueFull, got %v", gotErr)
+	}
+}
+
+type blockingUnclosableReader struct {
+	unblock <-chan struct{}
+}
+
+func (r blockingUnclosableReader) Read(_ []byte) (int, error) {
+	<-r.unblock
+	return 0, io.EOF
+}
+
+func TestBridgeRunUnclosableReaderCancelsPromptly(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	b := proxy.New(io.Discard, io.Discard)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- b.Run(ctx, blockingUnclosableReader{unblock: unblock}, blockingUnclosableReader{unblock: unblock})
+	}()
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run blocked on unclosable readers after ctx cancel")
 	}
 }
