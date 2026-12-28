@@ -17,8 +17,8 @@ const DefaultHandshakeTimeout = 30 * time.Second
 
 var errInvalidPreamble = errors.New("non-DAP connection preamble: expected Content-Length header")
 
-// ListenOption configures TCP listener hardening for ListenAndServeMulti and
-// ServeListenerMulti.
+// ListenOption configures TCP listener hardening for ListenAndServeOnce,
+// ServeListener, ListenAndServeMulti, and ServeListenerMulti.
 type ListenOption func(*listenConfig)
 
 type listenConfig struct {
@@ -92,6 +92,88 @@ func ValidateLoopbackAddr(addr string) error {
 		return fmt.Errorf("non-loopback listen address %q: %s is not a loopback address", addr, ip)
 	}
 	return nil
+}
+
+// ListenAndServeOnce listens on TCP addr, accepts a single DAP client with the
+// same loopback, preamble, handshake-timeout, and handler-cleanup safeguards as
+// ListenAndServeMulti, closes the listener immediately, and returns the
+// session's error. Returns nil on clean session exit or context cancellation.
+func ListenAndServeOnce(ctx context.Context, addr string, factory func() Handler, opts ...ListenOption) error {
+	if factory == nil {
+		return errors.New("dap server factory must not be nil")
+	}
+	cfg := applyListenOptions(opts)
+	if !cfg.allowRemote {
+		if err := ValidateLoopbackAddr(addr); err != nil {
+			return err
+		}
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serveListenerOnce(ctx, ln, factory, cfg)
+}
+
+// ServeListener serves a single DAP session on an existing net.Listener with
+// the same loopback, preamble, handshake-timeout, and handler-cleanup
+// safeguards as ServeListenerMulti, closing ln once a connection is accepted
+// (or on return) and returning the session's error. Returns nil on clean
+// session exit or context cancellation.
+func ServeListener(ctx context.Context, ln net.Listener, factory func() Handler, opts ...ListenOption) error {
+	if ln == nil {
+		return errors.New("dap server listener must not be nil")
+	}
+	if factory == nil {
+		return errors.New("dap server factory must not be nil")
+	}
+	cfg := applyListenOptions(opts)
+	return serveListenerOnce(ctx, ln, factory, cfg)
+}
+
+func serveListenerOnce(ctx context.Context, ln net.Listener, factory func() Handler, cfg listenConfig) error {
+	defer func() { _ = ln.Close() }()
+
+	if !cfg.allowRemote && isTCPAddr(ln.Addr()) {
+		if err := ValidateLoopbackAddr(ln.Addr().String()); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = ln.Close()
+	})
+
+	if cfg.onListen != nil {
+		cfg.onListen(ln.Addr())
+	}
+
+	var conn net.Conn
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			stopCancel()
+			if ctx.Err() != nil {
+				return nil
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				continue
+			}
+			return err
+		}
+		conn = c
+		break
+	}
+
+	stopCancel()
+	_ = ln.Close()
+	return serveAcceptedConn(ctx, conn, factory, cfg)
 }
 
 // ListenAndServeMulti listens on TCP addr and serves sequential DAP sessions
@@ -213,7 +295,7 @@ func serveListenerMulti(ctx context.Context, ln net.Listener, factory func() Han
 				mu.Unlock()
 				sessionWg.Done()
 			}()
-			serveAcceptedConn(ctx, c, factory, cfg)
+			_ = serveAcceptedConn(ctx, c, factory, cfg)
 		}(conn)
 	}
 
@@ -231,11 +313,11 @@ func serveListenerMulti(ctx context.Context, ln net.Listener, factory func() Han
 	return acceptErr
 }
 
-func serveAcceptedConn(ctx context.Context, conn net.Conn, factory func() Handler, cfg listenConfig) {
+func serveAcceptedConn(ctx context.Context, conn net.Conn, factory func() Handler, cfg listenConfig) error {
 	defer func() { _ = conn.Close() }()
 
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
 
 	stopConn := context.AfterFunc(ctx, func() {
@@ -245,18 +327,24 @@ func serveAcceptedConn(ctx context.Context, conn net.Conn, factory func() Handle
 
 	if cfg.handshakeTimeout > 0 {
 		if err := conn.SetReadDeadline(time.Now().Add(cfg.handshakeTimeout)); err != nil {
-			return
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
 	}
 
 	wrapped, err := validateDAPPreamble(conn)
 	if err != nil {
-		return
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
 	}
 
 	h := factory()
 	if h == nil {
-		return
+		return errors.New("dap server handler must not be nil")
 	}
 
 	var onFirstFrame func()
@@ -266,7 +354,7 @@ func serveAcceptedConn(ctx context.Context, conn net.Conn, factory func() Handle
 		}
 	}
 
-	_ = serve(ctx, wrapped, wrapped, wrapped.Close, h, serveOptions{
+	return serve(ctx, wrapped, wrapped, wrapped.Close, h, serveOptions{
 		waitReader:   true,
 		closeHandler: true,
 		onFirstFrame: onFirstFrame,

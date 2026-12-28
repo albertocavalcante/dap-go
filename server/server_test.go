@@ -920,6 +920,203 @@ func TestPipelinedRequestsDoNotCancelHealthySetup(t *testing.T) {
 	}
 }
 
+func TestServeListenerSuccessAndHandlerCleanup(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h := &closingStubHandler{id: 1}
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ServeListener(
+			t.Context(),
+			ln,
+			func() server.Handler { return h },
+			server.WithHandshakeTimeout(150*time.Millisecond),
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+		)
+	}()
+
+	addr := <-addrCh
+	c := daptest.Dial(t, addr)
+	c.Initialize(t)
+	c.ExpectInitialized(t)
+	// First frame clears handshake timeout so staying idle past it succeeds.
+	time.Sleep(220 * time.Millisecond)
+	c.ConfigurationDone(t)
+	c.Disconnect(t, false)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeListener returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after disconnect")
+	}
+	if !h.closed.Load() {
+		t.Fatal("expected handler Close to run before ServeListener returned")
+	}
+}
+
+func TestServeListenerMalformedFramesReturnError(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{"non_dap_preamble", "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"},
+		{"invalid_content_length", "Content-Length: nope\r\n\r\n"},
+		{"oversized_header", "Content-Length: 10\r\nX-Junk: " + strings.Repeat("a", 5000) + "\r\n\r\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addrCh := make(chan string, 1)
+			done := make(chan error, 1)
+			var factoryCalls atomic.Int32
+			h := &closingStubHandler{id: 1}
+
+			go func() {
+				done <- server.ListenAndServeOnce(
+					t.Context(),
+					"127.0.0.1:0",
+					func() server.Handler {
+						factoryCalls.Add(1)
+						return h
+					},
+					server.WithHandshakeTimeout(time.Second),
+					server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+				)
+			}()
+
+			addr := <-addrCh
+			var d net.Dialer
+			d.Timeout = time.Second
+			conn, err := d.DialContext(t.Context(), "tcp", addr)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			_, _ = io.WriteString(conn, tc.payload)
+			_ = conn.Close()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("expected non-nil error for %s, got nil", tc.name)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("ListenAndServeOnce did not return for %s", tc.name)
+			}
+
+			if tc.name == "non_dap_preamble" && factoryCalls.Load() != 0 {
+				t.Fatalf("factory called %d times for non-DAP preamble, want 0", factoryCalls.Load())
+			}
+			if factoryCalls.Load() > 0 && !h.closed.Load() {
+				t.Fatal("expected handler Close to run on malformed frame error")
+			}
+		})
+	}
+}
+
+func TestServeListenerHandshakeTimeoutAndCancel(t *testing.T) {
+	t.Run("handshake_timeout", func(t *testing.T) {
+		addrCh := make(chan string, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- server.ListenAndServeOnce(
+				t.Context(),
+				"127.0.0.1:0",
+				func() server.Handler { return &stubHandler{} },
+				server.WithHandshakeTimeout(100*time.Millisecond),
+				server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+			)
+		}()
+
+		addr := <-addrCh
+		var d net.Dialer
+		d.Timeout = time.Second
+		conn, err := d.DialContext(t.Context(), "tcp", addr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected handshake timeout error, got nil")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ListenAndServeOnce did not time out idle client")
+		}
+	})
+
+	t.Run("cancel_before_accept", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		addrCh := make(chan string, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- server.ListenAndServeOnce(
+				ctx,
+				"127.0.0.1:0",
+				func() server.Handler { return &stubHandler{} },
+				server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+			)
+		}()
+		<-addrCh
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil on clean cancel, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ListenAndServeOnce did not exit on cancel")
+		}
+	})
+
+	t.Run("cancel_during_active_session", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		h := &closingStubHandler{id: 1}
+		addrCh := make(chan string, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- server.ListenAndServeOnce(
+				ctx,
+				"127.0.0.1:0",
+				func() server.Handler { return h },
+				server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+			)
+		}()
+
+		addr := <-addrCh
+		c := daptest.Dial(t, addr)
+		c.Initialize(t)
+		c.ExpectInitialized(t)
+		cancel()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil on active-session cancel, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ListenAndServeOnce did not exit on active-session cancel")
+		}
+		if !h.closed.Load() {
+			t.Fatal("expected handler Close to complete on cancel")
+		}
+	})
+
+	t.Run("rejects_non_loopback", func(t *testing.T) {
+		if err := server.ListenAndServeOnce(t.Context(), "0.0.0.0:0", func() server.Handler { return &stubHandler{} }); err == nil {
+			t.Fatal("expected non-loopback address to be rejected")
+		}
+	})
+}
+
 type checkingHandler struct{ stubHandler }
 
 func (*checkingHandler) Attach(_ context.Context, sess *server.Session, _ *dap.AttachRequest) (*dap.AttachResponse, error) {
