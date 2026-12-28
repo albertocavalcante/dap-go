@@ -24,7 +24,7 @@ go test -race ./...
 For a synchronous attach or launch handshake, derive a timeout from
 `sess.StartupContext()` and check it before accepting the connection.
 The reader cancels setup on a decoded disconnect, input failure, session
-closure, or a full input queue stalled for 500 ms. Return a handler error
+closure, or a saturated input queue stalled for 500 ms. Return a handler error
 on cancellation. The dispatcher still sends replies in order and discards
 deferred events from failed requests.
 
