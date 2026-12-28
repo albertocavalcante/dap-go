@@ -1,12 +1,15 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,4 +236,555 @@ func TestListenAndServeTCPClosesListenerAfterAccept(t *testing.T) {
 		t.Fatal("ListenAndServe did not exit cleanly")
 	}
 	_ = strings.TrimSpace(addr)
+}
+
+type closingStubHandler struct {
+	stubHandler
+	id           int
+	closeStarted chan struct{}
+	allowClose   chan struct{}
+	closeDone    chan struct{}
+	closed       atomic.Bool
+}
+
+func (h *closingStubHandler) Close() error {
+	if h.closeStarted != nil {
+		close(h.closeStarted)
+	}
+	if h.allowClose != nil {
+		<-h.allowClose
+	}
+	h.closed.Store(true)
+	if h.closeDone != nil {
+		close(h.closeDone)
+	}
+	return nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func dialAndInitialize(t *testing.T, addr string) *daptest.Client {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var d net.Dialer
+		d.Timeout = time.Second
+		conn, err := d.DialContext(t.Context(), "tcp", addr)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		req := &dap.InitializeRequest{
+			Request: dap.Request{
+				ProtocolMessage: dap.ProtocolMessage{Seq: 1, Type: "request"},
+				Command:         "initialize",
+			},
+			Arguments: dap.InitializeRequestArguments{
+				AdapterID:       "daptest",
+				LinesStartAt1:   true,
+				ColumnsStartAt1: true,
+				PathFormat:      "path",
+			},
+		}
+		if err := dap.WriteProtocolMessage(conn, req); err == nil {
+			br := bufio.NewReader(conn)
+			msg, readErr := dap.ReadProtocolMessage(br)
+			if readErr == nil {
+				initResp, ok := msg.(*dap.InitializeResponse)
+				if !ok {
+					_ = conn.Close()
+					t.Fatalf("first message = %T, want *dap.InitializeResponse", msg)
+				}
+				if !initResp.Body.SupportsConfigurationDoneRequest {
+					_ = conn.Close()
+					t.Fatal("expected SupportsConfigurationDoneRequest=true")
+				}
+				_ = conn.SetDeadline(time.Time{})
+				bc := &bufferedConn{Conn: conn, r: br}
+				t.Cleanup(func() { _ = conn.Close() })
+				return daptest.NewClient(bc)
+			}
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s to admit and initialize client", addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func assertRejectedOrClosed(t *testing.T, addr string, payload []byte) {
+	t.Helper()
+	var d net.Dialer
+	d.Timeout = time.Second
+	conn, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if len(payload) > 0 {
+		_, _ = conn.Write(payload)
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err == nil {
+		t.Fatalf("expected connection to be closed promptly, but read %d bytes: %q", n, buf[:n])
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("connection to %s hung until read timeout instead of being closed promptly", addr)
+	}
+}
+
+func TestValidateLoopbackAddr(t *testing.T) {
+	allowed := []string{
+		"127.0.0.1:0",
+		"127.0.0.1:4711",
+		"127.0.0.2:4711",
+		"[::1]:4711",
+		"[::1]:0",
+		"localhost:4711",
+		"LOCALHOST:0",
+		"[::ffff:127.0.0.1]:4711",
+	}
+	for _, addr := range allowed {
+		if err := server.ValidateLoopbackAddr(addr); err != nil {
+			t.Errorf("ValidateLoopbackAddr(%q) = %v, want nil", addr, err)
+		}
+	}
+
+	rejected := []string{
+		"",
+		":4711",
+		"0.0.0.0:4711",
+		"[::]:4711",
+		"192.168.1.5:4711",
+		"[2001:db8::1]:4711",
+		"example.com:4711",
+		"127.0.0.1",
+		"::1:4711",
+		"[::ffff:0.0.0.0]:4711",
+	}
+	for _, addr := range rejected {
+		if err := server.ValidateLoopbackAddr(addr); err == nil {
+			t.Errorf("ValidateLoopbackAddr(%q) = nil, want error", addr)
+		}
+	}
+}
+
+func TestListenAndServeMultiLoopbackEnforcement(t *testing.T) {
+	factory := func() server.Handler { return &stubHandler{} }
+
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.168.1.5:4711"} {
+		if err := server.ListenAndServeMulti(t.Context(), addr, factory); err == nil {
+			t.Errorf("ListenAndServeMulti(%q) without WithAllowRemote = nil, want error", addr)
+		}
+	}
+
+	// ServeListenerMulti must also refuse a non-loopback TCP listener by default.
+	var lc net.ListenConfig
+	nonLoopLn, err := lc.Listen(t.Context(), "tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen 0.0.0.0:0: %v", err)
+	}
+	if err := server.ServeListenerMulti(t.Context(), nonLoopLn, factory); err == nil {
+		t.Fatal("ServeListenerMulti on 0.0.0.0:0 without WithAllowRemote = nil, want error")
+	}
+
+	// Explicitly opting into WithAllowRemote(true) allows binding 0.0.0.0:0.
+	ctx, cancel := context.WithCancel(t.Context())
+	addrCh := make(chan net.Addr, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ListenAndServeMulti(
+			ctx,
+			"0.0.0.0:0",
+			factory,
+			server.WithAllowRemote(true),
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr }),
+		)
+	}()
+
+	boundAddr := <-addrCh
+	_, port, err := net.SplitHostPort(boundAddr.String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", boundAddr, err)
+	}
+
+	c := daptest.Dial(t, net.JoinHostPort("127.0.0.1", port))
+	c.Initialize(t)
+	c.ExpectInitialized(t)
+	c.Disconnect(t, false)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeMulti returned error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServeMulti did not shut down promptly")
+	}
+}
+
+func TestListenAndServeMultiRejectsNonDAPPreamble(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "http-get", payload: []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")},
+		{name: "http-post", payload: []byte("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")},
+		{name: "http-head", payload: []byte("HEAD / HTTP/1.1\r\n\r\n")},
+		{name: "http-connect", payload: []byte("CONNECT example.com:443 HTTP/1.1\r\n\r\n")},
+		{name: "short-http-probe", payload: []byte("GET /")},
+		{name: "tls-client-hello", payload: []byte{0x16, 0x03, 0x01, 0x00, 0x05}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var factoryCalls atomic.Int32
+			addrCh := make(chan string, 1)
+			done := make(chan error, 1)
+
+			go func() {
+				done <- server.ListenAndServeMulti(
+					ctx,
+					"127.0.0.1:0",
+					func() server.Handler {
+						factoryCalls.Add(1)
+						return &stubHandler{}
+					},
+					// Long handshake timeout proves rejection is immediate rather than timeout-driven.
+					server.WithHandshakeTimeout(10*time.Second),
+					server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+				)
+			}()
+
+			addr := <-addrCh
+			assertRejectedOrClosed(t, addr, tc.payload)
+
+			if got := factoryCalls.Load(); got != 0 {
+				t.Fatalf("factory called %d times for non-DAP preamble, want 0", got)
+			}
+
+			// Listener must remain healthy and serve a valid DAP session afterwards.
+			c := dialAndInitialize(t, addr)
+			c.ExpectInitialized(t)
+			c.Disconnect(t, false)
+
+			if got := factoryCalls.Load(); got != 1 {
+				t.Fatalf("factory called %d times after valid session, want 1", got)
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("ListenAndServeMulti returned error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("ListenAndServeMulti did not exit cleanly")
+			}
+		})
+	}
+}
+
+func TestListenAndServeMultiRejectsConcurrentSecondClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var factoryCalls atomic.Int32
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+
+	go func() {
+		done <- server.ListenAndServeMulti(
+			ctx,
+			"127.0.0.1:0",
+			func() server.Handler {
+				factoryCalls.Add(1)
+				return &stubHandler{}
+			},
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+		)
+	}()
+
+	addr := <-addrCh
+	c1 := daptest.Dial(t, addr)
+	c1.Initialize(t)
+	c1.ExpectInitialized(t)
+
+	// Second concurrent client must be closed promptly without hanging or disrupting c1.
+	assertRejectedOrClosed(t, addr, nil)
+	assertRejectedOrClosed(t, addr, []byte("Content-Length: 2\r\n\r\n{}"))
+
+	// First session must continue working normally.
+	c1.ConfigurationDone(t)
+	ev := c1.Evaluate(t, "answer", 0, "repl")
+	if ev.Body.Result != "42" {
+		t.Fatalf("Evaluate = %q, want 42", ev.Body.Result)
+	}
+	c1.Disconnect(t, false)
+
+	if got := factoryCalls.Load(); got != 1 {
+		t.Fatalf("factory called %d times, want 1", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeMulti returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServeMulti did not exit cleanly")
+	}
+}
+
+func TestListenAndServeMultiSequentialReconnectAndTeardownBarrier(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	h1 := &closingStubHandler{
+		id:           1,
+		closeStarted: make(chan struct{}),
+		allowClose:   make(chan struct{}),
+		closeDone:    make(chan struct{}),
+	}
+	h2 := &closingStubHandler{
+		id:        2,
+		closeDone: make(chan struct{}),
+	}
+
+	var calls atomic.Int32
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ListenAndServeMulti(
+			ctx,
+			"127.0.0.1:0",
+			func() server.Handler {
+				switch calls.Add(1) {
+				case 1:
+					return h1
+				default:
+					return h2
+				}
+			},
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+		)
+	}()
+
+	addr := <-addrCh
+
+	// First session runs and disconnects cleanly.
+	c1 := daptest.Dial(t, addr)
+	c1.Initialize(t)
+	c1.ExpectInitialized(t)
+	c1.Disconnect(t, false)
+
+	// Wait until handler #1 is inside its Close() teardown barrier.
+	select {
+	case <-h1.closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler #1 Close was not invoked on disconnect")
+	}
+
+	// While teardown barrier is still active, a new client must be rejected promptly.
+	assertRejectedOrClosed(t, addr, nil)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("factory called %d times during teardown barrier, want 1", got)
+	}
+
+	// Release handler #1 teardown and wait for completion.
+	close(h1.allowClose)
+	select {
+	case <-h1.closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler #1 Close did not finish")
+	}
+
+	// Second sequential client connects to a fresh handler from factory().
+	c2 := dialAndInitialize(t, addr)
+	c2.ExpectInitialized(t)
+	c2.ConfigurationDone(t)
+	ev := c2.Evaluate(t, "answer", 0, "repl")
+	if ev.Body.Result != "42" {
+		t.Fatalf("second session Evaluate = %q, want 42", ev.Body.Result)
+	}
+	c2.Disconnect(t, false)
+
+	select {
+	case <-h2.closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler #2 Close did not run")
+	}
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("factory called %d times, want 2", got)
+	}
+	if !h1.initialized || !h2.initialized {
+		t.Fatalf("expected both handlers initialized: h1=%v h2=%v", h1.initialized, h2.initialized)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeMulti returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServeMulti did not exit cleanly")
+	}
+}
+
+func TestListenAndServeMultiHandshakeTimeoutRecovers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var factoryCalls atomic.Int32
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+
+	const handshakeTimeout = 120 * time.Millisecond
+	go func() {
+		done <- server.ListenAndServeMulti(
+			ctx,
+			"127.0.0.1:0",
+			func() server.Handler {
+				factoryCalls.Add(1)
+				return &stubHandler{}
+			},
+			server.WithHandshakeTimeout(handshakeTimeout),
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+		)
+	}()
+
+	addr := <-addrCh
+
+	// Idle client stalls without sending any bytes and must be closed by handshake timeout.
+	assertRejectedOrClosed(t, addr, nil)
+	if got := factoryCalls.Load(); got != 0 {
+		t.Fatalf("factory called %d times for idle stalled client, want 0", got)
+	}
+
+	// Client sends valid preamble + header but stalls mid-body; must also time out cleanly.
+	// Wait briefly until admitted so this specifically exercises mid-body timeout rather than active-slot rejection.
+	stalledBodyPayload := []byte("Content-Length: 100\r\n\r\n{\"seq\":1")
+	bodyDeadline := time.Now().Add(2 * time.Second)
+	for factoryCalls.Load() == 0 {
+		assertRejectedOrClosed(t, addr, stalledBodyPayload)
+		if factoryCalls.Load() > 0 {
+			break
+		}
+		if time.Now().After(bodyDeadline) {
+			t.Fatal("mid-body stalled client was never admitted to factory")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Next client sends Initialize promptly, then stays idle longer than handshakeTimeout;
+	// the handshake deadline must have been cleared after the first DAP message.
+	c := dialAndInitialize(t, addr)
+	c.ExpectInitialized(t)
+
+	time.Sleep(250 * time.Millisecond)
+	c.ConfigurationDone(t)
+	c.Disconnect(t, false)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeMulti returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServeMulti did not exit cleanly")
+	}
+}
+
+func TestListenAndServeMultiCleanShutdownOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &closingStubHandler{id: 1}
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+
+	go func() {
+		done <- server.ListenAndServeMulti(
+			ctx,
+			"127.0.0.1:0",
+			func() server.Handler { return h },
+			server.WithOnListen(func(addr net.Addr) { addrCh <- addr.String() }),
+		)
+	}()
+
+	addr := <-addrCh
+	var d net.Dialer
+	d.Timeout = time.Second
+	conn, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	c := daptest.NewClient(conn)
+	c.Initialize(t)
+	c.ExpectInitialized(t)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeMulti returned error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenAndServeMulti did not shut down promptly on ctx cancel")
+	}
+
+	if !h.closed.Load() {
+		t.Fatal("expected active handler Close to complete before ListenAndServeMulti returned")
+	}
+
+	// Active connection must be closed.
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 16)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("expected active client connection to be closed after ctx cancel")
+	}
+
+	// Listener must be closed and refuse new connections.
+	d.Timeout = 300 * time.Millisecond
+	if second, err := d.DialContext(t.Context(), "tcp", addr); err == nil {
+		_ = second.Close()
+		t.Fatalf("expected listener %s to be closed after ctx cancel", addr)
+	}
+}
+
+func TestBoundedHeaderLineRejection(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- server.ServeConn(t.Context(), serverConn, &stubHandler{})
+	}()
+
+	oversizedHeader := "X-Junk: " + strings.Repeat("a", 5000) + "\r\n\r\n"
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = io.WriteString(clientConn, oversizedHeader)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error for oversized DAP header line, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeConn did not reject oversized header line promptly")
+	}
+	_ = clientConn.Close()
+	<-writeDone
 }

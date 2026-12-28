@@ -28,6 +28,8 @@ import (
 const (
 	contentLengthHeader = "content-length:"
 	maxFrameBytes       = 16 * 1024 * 1024
+	maxHeaderLineBytes  = 4096
+	maxHeaderLines      = 16
 )
 
 // Session represents one active DAP client connection and provides thread-safe
@@ -190,14 +192,14 @@ func ServeStdio(ctx context.Context, h Handler) error {
 // ServeConn serves a single DAP session over rwc (such as a net.Conn or net.Pipe)
 // and closes rwc when the session ends.
 func ServeConn(ctx context.Context, rwc io.ReadWriteCloser, h Handler) error {
-	return serve(ctx, rwc, rwc, rwc.Close, h)
+	return serve(ctx, rwc, rwc, rwc.Close, h, serveOptions{waitReader: true})
 }
 
 // ServeStreams serves a single DAP session over arbitrary reader/writer streams.
 // On context cancellation or Session.Close, ServeStreams returns promptly; note
 // that an unclosable underlying io.Reader may remain blocked until its stream ends.
 func ServeStreams(ctx context.Context, r io.Reader, w io.Writer, h Handler) error {
-	return serve(ctx, r, w, nil, h)
+	return serve(ctx, r, w, nil, h, serveOptions{})
 }
 
 // ListenAndServe listens on addr (for example "127.0.0.1:0"), notifies onReady
@@ -226,7 +228,20 @@ func ListenAndServe(ctx context.Context, addr string, newHandler func() Handler,
 		}
 		return err
 	}
-	return ServeConn(ctx, conn, newHandler())
+
+	stopConn := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	wrapped, err := validateDAPPreamble(conn)
+	stopConn()
+	if err != nil {
+		_ = conn.Close()
+		if errors.Is(err, io.EOF) || ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	return ServeConn(ctx, wrapped, newHandler())
 }
 
 type rawFrame struct {
@@ -240,24 +255,35 @@ type baseHeader struct {
 	Command string `json:"command"`
 }
 
-func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, h Handler) error {
+type serveOptions struct {
+	waitReader   bool
+	closeHandler bool
+	onFirstFrame func()
+}
+
+func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, h Handler, opts serveOptions) error {
 	sess := newSession(w, closeFn)
-	defer func() { _ = sess.Close() }()
 
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = sess.Close()
 	})
-	defer stopCancel()
 
 	frameCh := make(chan rawFrame, 1)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		defer close(frameCh)
-		reader := bufio.NewReader(r)
+		reader := bufio.NewReaderSize(r, maxHeaderLineBytes)
+		firstFrame := true
 		for {
 			data, err := readRawFrame(reader)
+			if firstFrame {
+				firstFrame = false
+				if err == nil && opts.onFirstFrame != nil {
+					opts.onFirstFrame()
+				}
+			}
 			select {
 			case frameCh <- rawFrame{data: data, err: err}:
 			case <-sess.Done():
@@ -265,6 +291,20 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 			}
 			if err != nil {
 				return
+			}
+		}
+	}()
+
+	defer func() {
+		stopCancel()
+		cancel()
+		_ = sess.Close()
+		if opts.waitReader {
+			<-readerDone
+		}
+		if opts.closeHandler {
+			if closer, ok := h.(io.Closer); ok {
+				_ = closer.Close()
 			}
 		}
 	}()
@@ -387,22 +427,41 @@ func isExpectedShutdownErr(ctx context.Context, sess *Session, err error) bool {
 		sess.isClosed()
 }
 
+func readHeaderLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return "", fmt.Errorf("DAP header line exceeds %d bytes", r.Size())
+		}
+		return "", err
+	}
+	if len(line) > maxHeaderLineBytes {
+		return "", fmt.Errorf("DAP header line exceeds %d bytes", maxHeaderLineBytes)
+	}
+	return strings.TrimRight(string(line), "\r\n"), nil
+}
+
 func readRawFrame(r *bufio.Reader) ([]byte, error) {
 	contentLen := -1
-	for {
-		line, err := r.ReadString('\n')
+	for headerCount := 0; ; headerCount++ {
+		trimmed, err := readHeaderLine(r)
 		if err != nil {
 			return nil, err
 		}
-		trimmed := strings.TrimRight(line, "\r\n")
 		if trimmed == "" {
 			if contentLen < 0 {
-				return nil, fmt.Errorf("missing Content-Length header")
+				return nil, errors.New("missing Content-Length header")
 			}
 			break
 		}
+		if headerCount >= maxHeaderLines {
+			return nil, fmt.Errorf("too many DAP headers (max %d)", maxHeaderLines)
+		}
 		lower := strings.ToLower(trimmed)
 		if strings.HasPrefix(lower, contentLengthHeader) {
+			if contentLen >= 0 {
+				return nil, errors.New("duplicate Content-Length header")
+			}
 			val := strings.TrimSpace(trimmed[len(contentLengthHeader):])
 			n, convErr := strconv.Atoi(val)
 			if convErr != nil || n < 0 || n > maxFrameBytes {
