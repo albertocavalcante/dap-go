@@ -788,3 +788,114 @@ func TestBoundedHeaderLineRejection(t *testing.T) {
 	_ = clientConn.Close()
 	<-writeDone
 }
+
+type waitingHandler struct {
+	stubHandler
+	started  chan struct{}
+	finished chan struct{}
+}
+
+func (h *waitingHandler) Attach(_ context.Context, sess *server.Session, _ *dap.AttachRequest) (*dap.AttachResponse, error) {
+	close(h.started)
+	defer close(h.finished)
+	sess.Defer(func() { _ = sess.SendInitialized() })
+	<-sess.StartupContext().Done()
+	return nil, server.SilentError(server.ErrInvalidState, "setup canceled")
+}
+
+func TestDisconnectInterruptsSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		queued int
+		eof    bool
+	}{
+		{"immediate", 0, false},
+		{"intervening request", 1, false},
+		{"full queue", 2, false},
+		{"input closed", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &waitingHandler{started: make(chan struct{}), finished: make(chan struct{})}
+			c := daptest.StartPipe(t, h)
+			c.Initialize(t)
+			c.ExpectInitialized(t)
+			start := c.Send(t, &dap.AttachRequest{Request: dap.Request{Command: "attach"}})
+			select {
+			case <-h.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("attach did not start")
+			}
+			for range tc.queued {
+				c.Send(t, &dap.EvaluateRequest{Request: dap.Request{Command: "evaluate"}})
+			}
+			if tc.eof {
+				_ = c.Close()
+			} else if tc.queued < 2 {
+				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: "disconnect"}})
+			}
+			select {
+			case <-h.finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("startup still blocked")
+			}
+			if tc.eof {
+				return
+			}
+			c.ExpectErrorFor(t, start, "attach", false)
+			for range tc.queued {
+				daptest.ExpectType[*dap.EvaluateResponse](t, c)
+			}
+			if tc.queued == 2 {
+				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: "disconnect"}})
+			}
+			if !daptest.ExpectType[*dap.DisconnectResponse](t, c).Success {
+				t.Fatal("disconnect failed")
+			}
+		})
+	}
+}
+
+type checkingHandler struct{ stubHandler }
+
+func (*checkingHandler) Attach(_ context.Context, sess *server.Session, _ *dap.AttachRequest) (*dap.AttachResponse, error) {
+	if err := sess.StartupContext().Err(); err != nil {
+		return nil, err
+	}
+	return &dap.AttachResponse{}, nil
+}
+
+func TestInvalidDisconnectDoesNotCancelStartup(t *testing.T) {
+	client, backend := net.Pipe()
+	defer func() { _ = client.Close() }()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.ServeConn(t.Context(), backend, &checkingHandler{}) }()
+	reader := bufio.NewReader(client)
+	send := func(body string) dap.Message {
+		t.Helper()
+		if _, err := fmt.Fprintf(client, "Content-Length: %d\r\n\r\n%s", len(body), body); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := dap.ReadProtocolMessage(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	send(`{"type":"request","command":"initialize","seq":1}`)
+	if _, err := dap.ReadProtocolMessage(reader); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := send(`{"type":"request","command":"disconnect","seq":2,"arguments":{"restart":"bad"}}`).(*dap.ErrorResponse); !ok {
+		t.Fatal("expected invalid arguments")
+	}
+	if _, ok := send(`{"type":"request","command":"attach","seq":3}`).(*dap.AttachResponse); !ok {
+		t.Fatal("invalid disconnect interrupted setup")
+	}
+	send(`{"type":"request","command":"disconnect","seq":4}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

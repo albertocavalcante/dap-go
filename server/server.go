@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-dap"
 )
@@ -35,20 +36,25 @@ const (
 // Session represents one active DAP client connection and provides thread-safe
 // event emission with monotonic sequence numbers.
 type Session struct {
-	writeMu   sync.Mutex
-	writer    io.Writer
-	seq       int
-	deferred  []func()
-	closeOnce sync.Once
-	closeFn   func() error
-	done      chan struct{}
+	startup       context.Context
+	cancelStartup context.CancelFunc
+	writeMu       sync.Mutex
+	writer        io.Writer
+	seq           int
+	deferred      []func()
+	closeOnce     sync.Once
+	closeFn       func() error
+	done          chan struct{}
 }
 
-func newSession(w io.Writer, closeFn func() error) *Session {
+func newSession(ctx context.Context, w io.Writer, closeFn func() error) *Session {
+	startup, cancel := context.WithCancel(ctx)
 	return &Session{
-		writer:  w,
-		closeFn: closeFn,
-		done:    make(chan struct{}),
+		startup:       startup,
+		cancelStartup: cancel,
+		writer:        w,
+		closeFn:       closeFn,
+		done:          make(chan struct{}),
 	}
 }
 
@@ -78,6 +84,13 @@ func (s *Session) clearDeferred() {
 	s.writeMu.Unlock()
 }
 
+// StartupContext lets Attach and Launch interrupt synchronous setup without
+// closing the response stream. It is canceled when the reader sees a valid
+// disconnect, input ends, the session ends, or pipelined requests stall the
+// bounded input queue. Check it before committing a connection. Use the normal
+// handler context for the lifetime of a successfully started debuggee.
+func (s *Session) StartupContext() context.Context { return s.startup }
+
 // Done is closed when the session terminates.
 func (s *Session) Done() <-chan struct{} {
 	return s.done
@@ -96,6 +109,7 @@ func (s *Session) isClosed() bool {
 func (s *Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		s.cancelStartup()
 		close(s.done)
 		if s.closeFn != nil {
 			err = s.closeFn()
@@ -244,9 +258,56 @@ func ListenAndServe(ctx context.Context, addr string, newHandler func() Handler,
 	return ServeConn(ctx, wrapped, newHandler())
 }
 
-type rawFrame struct {
-	data []byte
-	err  error
+type inputFrame struct {
+	msg       dap.Message
+	decodeErr error
+	invalid   []byte
+	err       error
+}
+
+// Decode once, before enqueueing. Only a complete request that the dispatcher
+// itself recognizes may signal a disconnect.
+func readInput(reader *bufio.Reader) inputFrame {
+	data, err := readRawFrame(reader)
+	if err != nil {
+		return inputFrame{err: err}
+	}
+	msg, err := dap.DecodeProtocolMessage(data)
+	if err != nil {
+		return inputFrame{invalid: data, decodeErr: err}
+	}
+	return inputFrame{msg: msg}
+}
+
+// Keep the ordinary backpressure policy and never discard a queued message.
+// A stalled queue can hide disconnect behind unrelated requests. Unblock
+// opt-in startup work in that case, leaving response ordering to dispatch.
+func enqueueInput(sess *Session, frames chan<- inputFrame, frame inputFrame) bool {
+	if _, disconnect := frame.msg.(*dap.DisconnectRequest); disconnect || frame.err != nil {
+		sess.cancelStartup()
+	}
+	select {
+	case frames <- frame:
+		return true
+	default:
+	}
+	const stallBudget = 500 * time.Millisecond
+	timer := time.NewTimer(stallBudget)
+	defer timer.Stop()
+	select {
+	case frames <- frame:
+		return true
+	case <-sess.Done():
+		return false
+	case <-timer.C:
+		sess.cancelStartup()
+	}
+	select {
+	case frames <- frame:
+		return true
+	case <-sess.Done():
+		return false
+	}
 }
 
 type baseHeader struct {
@@ -262,14 +323,13 @@ type serveOptions struct {
 }
 
 func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, h Handler, opts serveOptions) error {
-	sess := newSession(w, closeFn)
-
 	ctx, cancel := context.WithCancel(ctx)
+	sess := newSession(ctx, w, closeFn)
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = sess.Close()
 	})
 
-	frameCh := make(chan rawFrame, 1)
+	frameCh := make(chan inputFrame, 1)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -277,19 +337,14 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 		reader := bufio.NewReaderSize(r, maxHeaderLineBytes)
 		firstFrame := true
 		for {
-			data, err := readRawFrame(reader)
+			frame := readInput(reader)
 			if firstFrame {
 				firstFrame = false
-				if err == nil && opts.onFirstFrame != nil {
+				if frame.err == nil && opts.onFirstFrame != nil {
 					opts.onFirstFrame()
 				}
 			}
-			select {
-			case frameCh <- rawFrame{data: data, err: err}:
-			case <-sess.Done():
-				return
-			}
-			if err != nil {
+			if !enqueueInput(sess, frameCh, frame) || frame.err != nil {
 				return
 			}
 		}
@@ -312,7 +367,7 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 	state := StateCreated
 
 	for {
-		var frame rawFrame
+		var frame inputFrame
 		select {
 		case <-ctx.Done():
 			return nil
@@ -339,7 +394,7 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 			closed bool
 			err    error
 		)
-		state, closed, err = handleFrame(ctx, sess, h, state, frame.data)
+		state, closed, err = handleFrame(ctx, sess, h, state, frame)
 		if err != nil {
 			if isExpectedShutdownErr(ctx, sess, err) {
 				return nil
@@ -352,11 +407,11 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 	}
 }
 
-func handleFrame(ctx context.Context, sess *Session, h Handler, state State, data []byte) (State, bool, error) {
-	msg, decodeErr := dap.DecodeProtocolMessage(data)
+func handleFrame(ctx context.Context, sess *Session, h Handler, state State, frame inputFrame) (State, bool, error) {
+	msg, decodeErr := frame.msg, frame.decodeErr
 	if decodeErr != nil {
 		var hdr baseHeader
-		if jsonErr := json.Unmarshal(data, &hdr); jsonErr == nil && hdr.Type == "request" {
+		if jsonErr := json.Unmarshal(frame.invalid, &hdr); jsonErr == nil && hdr.Type == "request" {
 			var respErr error
 			if strings.Contains(decodeErr.Error(), "not supported") || strings.Contains(decodeErr.Error(), "unknown") {
 				respErr = MethodNotSupported(hdr.Command)

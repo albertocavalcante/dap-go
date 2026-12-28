@@ -18,3 +18,15 @@ Reusable Go Debug Adapter Protocol (DAP) server runtime, utilities, proxy framin
 ```bash
 go test -race ./...
 ```
+
+## Interruptible connection setup
+
+For a synchronous attach or launch handshake, derive a timeout from
+`sess.StartupContext()` and check it before accepting the connection.
+The reader cancels setup on a decoded disconnect, input failure, session
+closure, or a full input queue stalled for 500 ms. Return a handler error
+on cancellation. The dispatcher still sends replies in order and discards
+deferred events from failed requests.
+
+Use the ordinary handler context for work that outlives setup. Handlers that
+do not use the startup context keep their normal cancellation behavior.
