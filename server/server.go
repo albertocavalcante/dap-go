@@ -27,10 +27,13 @@ import (
 )
 
 const (
-	contentLengthHeader = "content-length:"
-	maxFrameBytes       = 16 * 1024 * 1024
-	maxHeaderLineBytes  = 4096
-	maxHeaderLines      = 16
+	contentLengthHeader  = "content-length:"
+	maxFrameBytes        = 16 * 1024 * 1024
+	maxHeaderLineBytes   = 4096
+	maxHeaderLines       = 16
+	maxQueuedInputFrames = 64
+	maxQueuedInputBytes  = 2 * maxFrameBytes
+	inputStallBudget     = 500 * time.Millisecond
 )
 
 // Session represents one active DAP client connection and provides thread-safe
@@ -275,6 +278,92 @@ type inputFrame struct {
 	decodeErr error
 	invalid   []byte
 	err       error
+	size      int64
+}
+
+type inputQueue struct {
+	mu       sync.Mutex
+	frames   []inputFrame
+	head     int
+	count    int
+	bytes    int64
+	maxBytes int64
+	closed   bool
+	readable chan struct{}
+	writable chan struct{}
+}
+
+func newInputQueue(maxFrames int, maxBytes int64) *inputQueue {
+	return &inputQueue{
+		frames:   make([]inputFrame, maxFrames),
+		maxBytes: maxBytes,
+		readable: make(chan struct{}, 1),
+		writable: make(chan struct{}, 1),
+	}
+}
+
+func signalQueue(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (q *inputQueue) tryPush(frame inputFrame) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false
+	}
+	if q.count > 0 && (q.count >= len(q.frames) || q.bytes+frame.size > q.maxBytes) {
+		return false
+	}
+	idx := (q.head + q.count) % len(q.frames)
+	q.frames[idx] = frame
+	q.count++
+	q.bytes += frame.size
+	signalQueue(q.readable)
+	return true
+}
+
+func (q *inputQueue) pop(ctx context.Context, sess *Session) (inputFrame, bool) {
+	for {
+		q.mu.Lock()
+		if ctx.Err() != nil || sess.isClosed() {
+			q.mu.Unlock()
+			return inputFrame{}, false
+		}
+		if q.count > 0 {
+			frame := q.frames[q.head]
+			q.frames[q.head] = inputFrame{}
+			q.head = (q.head + 1) % len(q.frames)
+			q.count--
+			q.bytes -= frame.size
+			signalQueue(q.writable)
+			q.mu.Unlock()
+			return frame, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return inputFrame{}, false
+		}
+		q.mu.Unlock()
+
+		select {
+		case <-q.readable:
+		case <-ctx.Done():
+			return inputFrame{}, false
+		case <-sess.Done():
+			return inputFrame{}, false
+		}
+	}
+}
+
+func (q *inputQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	signalQueue(q.readable)
+	q.mu.Unlock()
 }
 
 // Decode once, before enqueueing. Only a complete request that the dispatcher
@@ -286,39 +375,45 @@ func readInput(reader *bufio.Reader) inputFrame {
 	}
 	msg, err := dap.DecodeProtocolMessage(data)
 	if err != nil {
-		return inputFrame{invalid: data, decodeErr: err}
+		return inputFrame{invalid: data, decodeErr: err, size: int64(len(data))}
 	}
-	return inputFrame{msg: msg}
+	return inputFrame{msg: msg, size: int64(len(data))}
 }
 
-// Keep the ordinary backpressure policy and never discard a queued message.
-// A stalled queue can hide disconnect behind unrelated requests. Unblock
-// opt-in startup work in that case, leaving response ordering to dispatch.
-func enqueueInput(sess *Session, frames chan<- inputFrame, frame inputFrame) bool {
+// Keep bounded backpressure and never discard a queued message. Buffering
+// ordinary pipelined requests lets the reader observe DisconnectRequest without
+// falsely canceling healthy Attach/Launch setup; only a saturated queue that
+// stalls for inputStallBudget interrupts StartupContext.
+func enqueueInput(sess *Session, queue *inputQueue, frame inputFrame) bool {
 	if _, disconnect := frame.msg.(*dap.DisconnectRequest); disconnect || frame.err != nil {
 		sess.cancelDisconnect()
 	}
-	select {
-	case frames <- frame:
+	if queue.tryPush(frame) {
 		return true
-	default:
 	}
-	const stallBudget = 500 * time.Millisecond
-	timer := time.NewTimer(stallBudget)
+	timer := time.NewTimer(inputStallBudget)
 	defer timer.Stop()
-	select {
-	case frames <- frame:
-		return true
-	case <-sess.Done():
-		return false
-	case <-timer.C:
-		sess.cancelStartup()
-	}
-	select {
-	case frames <- frame:
-		return true
-	case <-sess.Done():
-		return false
+	startupCanceled := false
+	for {
+		if !startupCanceled {
+			select {
+			case <-queue.writable:
+			case <-sess.Done():
+				return false
+			case <-timer.C:
+				sess.cancelStartup()
+				startupCanceled = true
+			}
+		} else {
+			select {
+			case <-queue.writable:
+			case <-sess.Done():
+				return false
+			}
+		}
+		if queue.tryPush(frame) {
+			return true
+		}
 	}
 }
 
@@ -341,11 +436,11 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 		_ = sess.Close()
 	})
 
-	frameCh := make(chan inputFrame, 1)
+	queue := newInputQueue(maxQueuedInputFrames, maxQueuedInputBytes)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer close(frameCh)
+		defer queue.close()
 		reader := bufio.NewReaderSize(r, maxHeaderLineBytes)
 		firstFrame := true
 		for {
@@ -356,7 +451,7 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 					opts.onFirstFrame()
 				}
 			}
-			if !enqueueInput(sess, frameCh, frame) || frame.err != nil {
+			if !enqueueInput(sess, queue, frame) || frame.err != nil {
 				return
 			}
 		}
@@ -379,17 +474,9 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, closeFn func() error, 
 	state := StateCreated
 
 	for {
-		var frame inputFrame
-		select {
-		case <-ctx.Done():
+		frame, ok := queue.pop(ctx, sess)
+		if !ok {
 			return nil
-		case <-sess.Done():
-			return nil
-		case f, ok := <-frameCh:
-			if !ok {
-				return nil
-			}
-			frame = f
 		}
 
 		if ctx.Err() != nil || sess.isClosed() {
