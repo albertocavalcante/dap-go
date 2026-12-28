@@ -36,25 +36,30 @@ const (
 // Session represents one active DAP client connection and provides thread-safe
 // event emission with monotonic sequence numbers.
 type Session struct {
-	startup       context.Context
-	cancelStartup context.CancelFunc
-	writeMu       sync.Mutex
-	writer        io.Writer
-	seq           int
-	deferred      []func()
-	closeOnce     sync.Once
-	closeFn       func() error
-	done          chan struct{}
+	disconnect       context.Context
+	cancelDisconnect context.CancelFunc
+	startup          context.Context
+	cancelStartup    context.CancelFunc
+	writeMu          sync.Mutex
+	writer           io.Writer
+	seq              int
+	deferred         []func()
+	closeOnce        sync.Once
+	closeFn          func() error
+	done             chan struct{}
 }
 
 func newSession(ctx context.Context, w io.Writer, closeFn func() error) *Session {
-	startup, cancel := context.WithCancel(ctx)
+	disconnect, cancelDisconnect := context.WithCancel(ctx)
+	startup, cancel := context.WithCancel(disconnect)
 	return &Session{
-		startup:       startup,
-		cancelStartup: cancel,
-		writer:        w,
-		closeFn:       closeFn,
-		done:          make(chan struct{}),
+		disconnect:       disconnect,
+		cancelDisconnect: cancelDisconnect,
+		startup:          startup,
+		cancelStartup:    cancel,
+		writer:           w,
+		closeFn:          closeFn,
+		done:             make(chan struct{}),
 	}
 }
 
@@ -91,6 +96,13 @@ func (s *Session) clearDeferred() {
 // handler context for the lifetime of a successfully started debuggee.
 func (s *Session) StartupContext() context.Context { return s.startup }
 
+// DisconnectContext lets a handler stop waiting for a backend while the
+// response stream is still open. The reader cancels it when it observes a
+// valid disconnect or input ends. Session closure also cancels it.
+// Unlike StartupContext, a stalled input queue alone does not cancel it.
+// Bound backend waits separately because a full queue can delay the reader.
+func (s *Session) DisconnectContext() context.Context { return s.disconnect }
+
 // Done is closed when the session terminates.
 func (s *Session) Done() <-chan struct{} {
 	return s.done
@@ -109,7 +121,7 @@ func (s *Session) isClosed() bool {
 func (s *Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.cancelStartup()
+		s.cancelDisconnect()
 		close(s.done)
 		if s.closeFn != nil {
 			err = s.closeFn()
@@ -284,7 +296,7 @@ func readInput(reader *bufio.Reader) inputFrame {
 // opt-in startup work in that case, leaving response ordering to dispatch.
 func enqueueInput(sess *Session, frames chan<- inputFrame, frame inputFrame) bool {
 	if _, disconnect := frame.msg.(*dap.DisconnectRequest); disconnect || frame.err != nil {
-		sess.cancelStartup()
+		sess.cancelDisconnect()
 	}
 	select {
 	case frames <- frame:

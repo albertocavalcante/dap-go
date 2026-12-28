@@ -790,18 +790,22 @@ func TestBoundedHeaderLineRejection(t *testing.T) {
 }
 
 type waitingHandler struct {
+	disconnect context.Context
 	stubHandler
 	started  chan struct{}
 	finished chan struct{}
 }
 
 func (h *waitingHandler) Attach(_ context.Context, sess *server.Session, _ *dap.AttachRequest) (*dap.AttachResponse, error) {
+	h.disconnect = sess.DisconnectContext()
 	close(h.started)
 	defer close(h.finished)
 	sess.Defer(func() { _ = sess.SendInitialized() })
 	<-sess.StartupContext().Done()
 	return nil, server.SilentError(server.ErrInvalidState, "setup canceled")
 }
+
+const disconnectCommand = "disconnect"
 
 func TestDisconnectInterruptsSetup(t *testing.T) {
 	for _, tc := range []struct {
@@ -831,12 +835,16 @@ func TestDisconnectInterruptsSetup(t *testing.T) {
 			if tc.eof {
 				_ = c.Close()
 			} else if tc.queued < 2 {
-				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: "disconnect"}})
+				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: disconnectCommand}})
 			}
 			select {
 			case <-h.finished:
 			case <-time.After(2 * time.Second):
 				t.Fatal("startup still blocked")
+			}
+			// Queue pressure only interrupts setup. The session remains live.
+			if got, want := h.disconnect.Err() != nil, tc.queued < 2; got != want {
+				t.Fatalf("disconnect cancellation = %v, want %v", got, want)
 			}
 			if tc.eof {
 				return
@@ -846,7 +854,7 @@ func TestDisconnectInterruptsSetup(t *testing.T) {
 				daptest.ExpectType[*dap.EvaluateResponse](t, c)
 			}
 			if tc.queued == 2 {
-				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: "disconnect"}})
+				c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: disconnectCommand}})
 			}
 			if !daptest.ExpectType[*dap.DisconnectResponse](t, c).Success {
 				t.Fatal("disconnect failed")
@@ -858,6 +866,9 @@ func TestDisconnectInterruptsSetup(t *testing.T) {
 type checkingHandler struct{ stubHandler }
 
 func (*checkingHandler) Attach(_ context.Context, sess *server.Session, _ *dap.AttachRequest) (*dap.AttachResponse, error) {
+	if err := sess.DisconnectContext().Err(); err != nil {
+		return nil, err
+	}
 	if err := sess.StartupContext().Err(); err != nil {
 		return nil, err
 	}
@@ -897,5 +908,38 @@ func TestInvalidDisconnectDoesNotCancelStartup(t *testing.T) {
 	send(`{"type":"request","command":"disconnect","seq":4}`)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+type waitingEvalHandler struct {
+	stubHandler
+	started chan struct{}
+}
+
+func (h *waitingEvalHandler) Evaluate(_ context.Context, sess *server.Session, _ *dap.EvaluateRequest) (*dap.EvaluateResponse, error) {
+	close(h.started)
+	select {
+	case <-sess.DisconnectContext().Done():
+		return nil, server.SilentError(server.ErrInvalidState, "session ending")
+	case <-time.After(2 * time.Second):
+		return &dap.EvaluateResponse{}, nil
+	}
+}
+
+func TestDisconnectInterruptsActiveRequest(t *testing.T) {
+	h := &waitingEvalHandler{started: make(chan struct{})}
+	c := daptest.StartPipe(t, h)
+	c.Initialize(t)
+	c.ExpectInitialized(t)
+	seq := c.Send(t, &dap.EvaluateRequest{Request: dap.Request{Command: "evaluate"}})
+	select {
+	case <-h.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("evaluate did not start")
+	}
+	c.Send(t, &dap.DisconnectRequest{Request: dap.Request{Command: disconnectCommand}})
+	c.ExpectErrorFor(t, seq, "evaluate", false)
+	if !daptest.ExpectType[*dap.DisconnectResponse](t, c).Success {
+		t.Fatal("disconnect failed")
 	}
 }
