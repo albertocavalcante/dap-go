@@ -35,9 +35,25 @@ type Handler interface {
 	Terminate(ctx context.Context, sess *Session, req *dap.TerminateRequest) (*dap.TerminateResponse, error)
 }
 
+// ExceptionInfoHandler may optionally be implemented by a Handler to accept
+// DAP exceptionInfo requests with a typed signature instead of FallbackHandler.
+// Handlers that do not implement this interface continue to fall back to
+// FallbackHandler (if implemented) or return MethodNotSupported.
+type ExceptionInfoHandler interface {
+	ExceptionInfo(ctx context.Context, sess *Session, req *dap.ExceptionInfoRequest) (*dap.ExceptionInfoResponse, error)
+}
+
+// LoadedSourcesHandler may optionally be implemented by a Handler to accept
+// DAP loadedSources requests with a typed signature instead of FallbackHandler.
+// Handlers that do not implement this interface continue to fall back to
+// FallbackHandler (if implemented) or return MethodNotSupported.
+type LoadedSourcesHandler interface {
+	LoadedSources(ctx context.Context, sess *Session, req *dap.LoadedSourcesRequest) (*dap.LoadedSourcesResponse, error)
+}
+
 // FallbackHandler may optionally be implemented by a Handler to accept DAP
 // requests beyond the typed Handler methods (such as completions, restart,
-// cancel, or exceptionInfo).
+// or cancel).
 type FallbackHandler interface {
 	HandleRequest(ctx context.Context, sess *Session, req dap.RequestMessage) (dap.ResponseMessage, error)
 }
@@ -176,10 +192,24 @@ func Dispatch(ctx context.Context, sess *Session, h Handler, msg dap.RequestMess
 		return h.Disconnect(ctx, sess, req)
 	case *dap.TerminateRequest:
 		return h.Terminate(ctx, sess, req)
-	default:
-		if fb, ok := h.(FallbackHandler); ok {
-			return fb.HandleRequest(ctx, sess, msg)
+	case *dap.ExceptionInfoRequest:
+		if eh, ok := h.(ExceptionInfoHandler); ok {
+			return eh.ExceptionInfo(ctx, sess, req)
 		}
-		return nil, MethodNotSupported(msg.GetRequest().Command)
+		return dispatchFallback(ctx, sess, h, msg)
+	case *dap.LoadedSourcesRequest:
+		if lh, ok := h.(LoadedSourcesHandler); ok {
+			return lh.LoadedSources(ctx, sess, req)
+		}
+		return dispatchFallback(ctx, sess, h, msg)
+	default:
+		return dispatchFallback(ctx, sess, h, msg)
 	}
+}
+
+func dispatchFallback(ctx context.Context, sess *Session, h Handler, msg dap.RequestMessage) (dap.ResponseMessage, error) {
+	if fb, ok := h.(FallbackHandler); ok {
+		return fb.HandleRequest(ctx, sess, msg)
+	}
+	return nil, MethodNotSupported(msg.GetRequest().Command)
 }
