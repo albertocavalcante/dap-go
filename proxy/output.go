@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"io"
 	"sync"
 	"unicode/utf8"
@@ -101,9 +102,14 @@ func WithForwardObserver(w io.Writer) ForwardOption {
 // next read so multi-byte characters straddling chunk boundaries are never
 // replaced with U+FFFD in JSON output. Any trailing incomplete bytes remaining
 // at EOF are flushed before returning.
-func (b *Bridge) ForwardOutput(r io.Reader, category string, opts ...ForwardOption) {
+//
+// It returns nil at EOF, and otherwise the error of r after it has forwarded
+// what was read. A pipe that is closed during the read, for example by
+// [os/exec.Cmd.Wait], gives an error that matches [os.ErrClosed]. An event that waits for the client's initialize response counts
+// as sent, so it does not reach the fallback if the session ends before that.
+func (b *Bridge) ForwardOutput(r io.Reader, category string, opts ...ForwardOption) error {
 	if r == nil {
-		return
+		return nil
 	}
 	cfg := forwardConfig{chunkSize: defaultOutputChunkBytes}
 	for _, opt := range opts {
@@ -144,7 +150,10 @@ func (b *Bridge) ForwardOutput(r io.Reader, category string, opts ...ForwardOpti
 			if carry > 0 {
 				emit(buf[:carry])
 			}
-			return
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
 		}
 	}
 }
