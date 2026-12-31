@@ -2,11 +2,13 @@ package proxy_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/albertocavalcante/dap-go/daptest"
@@ -88,10 +90,9 @@ func TestBridgeForwardOutputUTF8Boundary(t *testing.T) {
 	// Construct payload where 4-byte 🚀 and 2-byte é straddle a 5-byte chunk boundary.
 	payload := "aaaa🚀ébbbb🚀écccc\n"
 	tail := proxy.NewTailBuffer(64)
-	fwdDone := make(chan struct{})
+	fwdDone := make(chan error, 1)
 	go func() {
-		defer close(fwdDone)
-		b.ForwardOutput(
+		fwdDone <- b.ForwardOutput(
 			strings.NewReader(payload),
 			"stderr",
 			proxy.WithForwardChunkSize(5),
@@ -110,7 +111,9 @@ func TestBridgeForwardOutputUTF8Boundary(t *testing.T) {
 		}
 		got.WriteString(ev.Body.Output)
 	}
-	<-fwdDone
+	if err := <-fwdDone; err != nil {
+		t.Fatalf("ForwardOutput = %v", err)
+	}
 
 	if got.String() != payload {
 		t.Fatalf("forwarded output = %q, want %q", got.String(), payload)
@@ -145,7 +148,9 @@ func TestBridgeForwardOutputUTF8Boundary(t *testing.T) {
 func TestBridgeForwardOutputFallbackAndTrailingBytes(t *testing.T) {
 	b := proxy.New(io.Discard, io.Discard)
 	// Nil reader is a safe no-op.
-	b.ForwardOutput(nil, "stderr")
+	if err := b.ForwardOutput(nil, "stderr"); err != nil {
+		t.Fatalf("ForwardOutput(nil) = %v", err)
+	}
 
 	// Saturate pre-initialize startup queue so subsequent chunks hit fallback.
 	for range 300 {
@@ -158,18 +163,34 @@ func TestBridgeForwardOutputFallbackAndTrailingBytes(t *testing.T) {
 	var fallback bytes.Buffer
 	// Include a truncated 4-byte UTF-8 sequence at EOF to confirm EOF flush.
 	input := append([]byte("overflow-tail-"), 0xF0, 0x9F)
-	b.ForwardOutput(
+	if err := b.ForwardOutput(
 		bytes.NewReader(input),
 		"stderr",
 		proxy.WithForwardChunkSize(4),
 		proxy.WithForwardObserver(tail),
 		proxy.WithForwardFallback(&fallback),
-	)
+	); err != nil {
+		t.Fatalf("ForwardOutput = %v", err)
+	}
 
 	if !bytes.Equal(fallback.Bytes(), input) {
 		t.Fatalf("fallback = %x, want %x", fallback.Bytes(), input)
 	}
 	if !bytes.Equal(tail.Bytes(), input) {
 		t.Fatalf("tail = %x, want %x", tail.Bytes(), input)
+	}
+}
+
+func TestBridgeForwardOutputReturnsReadError(t *testing.T) {
+	for _, want := range []error{io.ErrUnexpectedEOF, io.ErrClosedPipe} {
+		b := proxy.New(io.Discard, io.Discard)
+		tail := proxy.NewTailBuffer(32)
+		r := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(want))
+		if err := b.ForwardOutput(r, "stderr", proxy.WithForwardObserver(tail)); !errors.Is(err, want) {
+			t.Errorf("ForwardOutput = %v, want %v", err, want)
+		}
+		if tail.String() != "partial" {
+			t.Errorf("forwarded %q before the error, want %q", tail.String(), "partial")
+		}
 	}
 }
