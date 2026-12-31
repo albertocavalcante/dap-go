@@ -1197,3 +1197,148 @@ func TestDisconnectInterruptsActiveRequest(t *testing.T) {
 		t.Fatal("disconnect failed")
 	}
 }
+
+type typedOptionalHandler struct {
+	server.UnimplementedHandler
+	fallbackCalls int
+}
+
+func (h *typedOptionalHandler) Initialize(_ context.Context, _ *server.Session, _ *dap.InitializeRequest) (*dap.InitializeResponse, error) {
+	return &dap.InitializeResponse{
+		Body: dap.Capabilities{
+			SupportsExceptionInfoRequest: true,
+			SupportsLoadedSourcesRequest: true,
+		},
+	}, nil
+}
+
+func (h *typedOptionalHandler) ExceptionInfo(_ context.Context, _ *server.Session, req *dap.ExceptionInfoRequest) (*dap.ExceptionInfoResponse, error) {
+	return &dap.ExceptionInfoResponse{
+		Body: dap.ExceptionInfoResponseBody{
+			ExceptionId: fmt.Sprintf("thread-%d-boom", req.Arguments.ThreadId),
+			Description: "starlark runtime error",
+			BreakMode:   "always",
+		},
+	}, nil
+}
+
+func (h *typedOptionalHandler) LoadedSources(_ context.Context, _ *server.Session, _ *dap.LoadedSourcesRequest) (*dap.LoadedSourcesResponse, error) {
+	return &dap.LoadedSourcesResponse{
+		Body: dap.LoadedSourcesResponseBody{
+			Sources: []dap.Source{{Name: "defs.bzl", Path: "/ws/defs.bzl"}},
+		},
+	}, nil
+}
+
+func (h *typedOptionalHandler) HandleRequest(_ context.Context, _ *server.Session, req dap.RequestMessage) (dap.ResponseMessage, error) {
+	h.fallbackCalls++
+	return nil, server.MethodNotSupported(req.GetRequest().Command)
+}
+
+const (
+	cmdExceptionInfo = "exceptionInfo"
+	cmdLoadedSources = "loadedSources"
+)
+
+func TestOptionalTypedHandlers(t *testing.T) {
+	h := &typedOptionalHandler{}
+	c := daptest.StartPipe(t, h)
+	c.Initialize(t)
+
+	excSeq := c.Send(t, &dap.ExceptionInfoRequest{
+		Request:   dap.Request{Command: cmdExceptionInfo},
+		Arguments: dap.ExceptionInfoArguments{ThreadId: 7},
+	})
+	excResp := daptest.ExpectType[*dap.ExceptionInfoResponse](t, c)
+	if excResp.RequestSeq != excSeq || !excResp.Success || excResp.Body.ExceptionId != "thread-7-boom" {
+		t.Fatalf("unexpected ExceptionInfoResponse: %+v", excResp)
+	}
+
+	srcSeq := c.Send(t, &dap.LoadedSourcesRequest{
+		Request: dap.Request{Command: cmdLoadedSources},
+	})
+	srcResp := daptest.ExpectType[*dap.LoadedSourcesResponse](t, c)
+	if srcResp.RequestSeq != srcSeq || !srcResp.Success || len(srcResp.Body.Sources) != 1 || srcResp.Body.Sources[0].Path != "/ws/defs.bzl" {
+		t.Fatalf("unexpected LoadedSourcesResponse: %+v", srcResp)
+	}
+
+	if h.fallbackCalls != 0 {
+		t.Fatalf("FallbackHandler called %d times, want 0 when typed optional interfaces are implemented", h.fallbackCalls)
+	}
+
+	c.Disconnect(t, false)
+}
+
+type fallbackOnlyOptionalHandler struct {
+	server.UnimplementedHandler
+}
+
+func (fallbackOnlyOptionalHandler) Initialize(_ context.Context, _ *server.Session, _ *dap.InitializeRequest) (*dap.InitializeResponse, error) {
+	return &dap.InitializeResponse{}, nil
+}
+
+func (fallbackOnlyOptionalHandler) HandleRequest(_ context.Context, _ *server.Session, req dap.RequestMessage) (dap.ResponseMessage, error) {
+	switch req.(type) {
+	case *dap.ExceptionInfoRequest:
+		return &dap.ExceptionInfoResponse{
+			Body: dap.ExceptionInfoResponseBody{ExceptionId: "via-fallback"},
+		}, nil
+	case *dap.LoadedSourcesRequest:
+		return &dap.LoadedSourcesResponse{
+			Body: dap.LoadedSourcesResponseBody{Sources: []dap.Source{{Name: "fallback.bzl"}}},
+		}, nil
+	default:
+		return nil, server.MethodNotSupported(req.GetRequest().Command)
+	}
+}
+
+func TestOptionalTypedHandlersPreserveFallbackAndDefault(t *testing.T) {
+	t.Run("falls back to FallbackHandler", func(t *testing.T) {
+		c := daptest.StartPipe(t, fallbackOnlyOptionalHandler{})
+		c.Initialize(t)
+
+		excSeq := c.Send(t, &dap.ExceptionInfoRequest{
+			Request:   dap.Request{Command: cmdExceptionInfo},
+			Arguments: dap.ExceptionInfoArguments{ThreadId: 1},
+		})
+		excResp := daptest.ExpectType[*dap.ExceptionInfoResponse](t, c)
+		if excResp.RequestSeq != excSeq || excResp.Body.ExceptionId != "via-fallback" {
+			t.Fatalf("unexpected fallback ExceptionInfoResponse: %+v", excResp)
+		}
+
+		srcSeq := c.Send(t, &dap.LoadedSourcesRequest{
+			Request: dap.Request{Command: cmdLoadedSources},
+		})
+		srcResp := daptest.ExpectType[*dap.LoadedSourcesResponse](t, c)
+		if srcResp.RequestSeq != srcSeq || len(srcResp.Body.Sources) != 1 || srcResp.Body.Sources[0].Name != "fallback.bzl" {
+			t.Fatalf("unexpected fallback LoadedSourcesResponse: %+v", srcResp)
+		}
+		c.Disconnect(t, false)
+	})
+
+	t.Run("returns MethodNotSupported when unimplemented", func(t *testing.T) {
+		c := daptest.StartPipe(t, &minimalInitHandler{})
+		c.Initialize(t)
+
+		excSeq := c.Send(t, &dap.ExceptionInfoRequest{
+			Request:   dap.Request{Command: cmdExceptionInfo},
+			Arguments: dap.ExceptionInfoArguments{ThreadId: 1},
+		})
+		c.ExpectErrorFor(t, excSeq, cmdExceptionInfo, false)
+
+		srcSeq := c.Send(t, &dap.LoadedSourcesRequest{
+			Request: dap.Request{Command: cmdLoadedSources},
+		})
+		c.ExpectErrorFor(t, srcSeq, cmdLoadedSources, false)
+
+		c.Disconnect(t, false)
+	})
+}
+
+type minimalInitHandler struct {
+	server.UnimplementedHandler
+}
+
+func (minimalInitHandler) Initialize(_ context.Context, _ *server.Session, _ *dap.InitializeRequest) (*dap.InitializeResponse, error) {
+	return &dap.InitializeResponse{}, nil
+}
