@@ -104,7 +104,8 @@ func WithForwardObserver(w io.Writer) ForwardOption {
 // at EOF are flushed before returning.
 //
 // It returns nil at EOF, and otherwise the error of r after it has forwarded
-// what was read. An event that waits for the client's initialize response counts
+// what was read. A pipe that is closed during the read, for example by
+// [os/exec.Cmd.Wait], gives an error that matches [os.ErrClosed]. An event that waits for the client's initialize response counts
 // as sent, so it does not reach the fallback if the session ends before that.
 func (b *Bridge) ForwardOutput(r io.Reader, category string, opts ...ForwardOption) error {
 	if r == nil {
