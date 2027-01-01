@@ -68,7 +68,9 @@ type Transform func(json.RawMessage) (json.RawMessage, error)
 // translation. A nil transform passes messages through. Calls are serial
 // within each direction but may overlap across directions. Callbacks must
 // return promptly and synchronize shared state. Events injected through
-// SendClientEvent bypass both transforms.
+// SendClientEvent bypass both transforms. If either reader cannot be closed,
+// Run can return while a pump is still active and may call a transform later.
+// Use RunConns or two closable readers to join both pumps before return.
 func NewWithTransforms(clientW, backendW io.Writer, fromClient, fromBackend Transform) *Bridge {
 	b := New(clientW, backendW)
 	b.fromClient = fromClient

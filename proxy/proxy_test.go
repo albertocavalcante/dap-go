@@ -316,10 +316,10 @@ func TestTransformErrorDoesNotForwardFrame(t *testing.T) {
 		b := proxy.NewWithTransforms(front, back, outgoing, incoming)
 		done := make(chan error, 1)
 		go func() { done <- b.RunConns(t.Context(), front, back) }()
-		if err := dap.WriteBaseMessage(sender, []byte(`{"type":"event","event":"custom","seq":1}`)); err != nil {
+		if err := receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if err := receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		if err := dap.WriteBaseMessage(sender, []byte(`{"type":"event","event":"custom","seq":1}`)); err != nil {
 			t.Fatal(err)
 		}
 		if n, err := receiver.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
