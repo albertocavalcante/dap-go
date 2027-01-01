@@ -255,3 +255,104 @@ func TestBridgeRunUnclosableReaderCancelsPromptly(t *testing.T) {
 		t.Fatal("Run blocked on unclosable readers after ctx cancel")
 	}
 }
+
+func TestTransformBeforeSequenceTranslation(t *testing.T) {
+	client, front := net.Pipe()
+	back, backend := net.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = backend.Close() }()
+	for _, conn := range []net.Conn{client, backend} {
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace := func(from, to string) proxy.Transform {
+		return func(raw json.RawMessage) (json.RawMessage, error) {
+			if !bytes.Contains(raw, []byte(from)) {
+				return nil, fmt.Errorf("missing %q before translation in %s", from, raw)
+			}
+			return bytes.Replace(raw, []byte(from), []byte(to), 1), nil
+		}
+	}
+	b := proxy.NewWithTransforms(front, back,
+		replace(`"request_seq":1,"success":true`, `"request_seq":1,"success":false`),
+		replace(`"seq":42,"command":"vendor"`, `"seq":42,"command":"translated"`))
+	done := make(chan error, 1)
+	go func() { done <- b.RunConns(t.Context(), front, back) }()
+	if err := dap.WriteBaseMessage(backend, []byte(`{"type":"request","seq":42,"command":"vendor"}`)); err != nil {
+		t.Fatal(err)
+	}
+	request, err := dap.ReadBaseMessage(bufio.NewReader(client))
+	if err != nil || string(request) != `{"command":"translated","seq":1,"type":"request"}` {
+		t.Fatalf("forwarded request = %s, err = %v", request, err)
+	}
+	if err := dap.WriteBaseMessage(client, []byte(`{"type":"response","request_seq":1,"success":true,"seq":9,"command":"translated"}`)); err != nil {
+		t.Fatal(err)
+	}
+	response, err := dap.ReadBaseMessage(bufio.NewReader(backend))
+	if err != nil || string(response) != `{"command":"translated","request_seq":42,"seq":9,"success":false,"type":"response"}` {
+		t.Fatalf("forwarded response = %s, err = %v", response, err)
+	}
+	_ = client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTransformErrorDoesNotForwardFrame(t *testing.T) {
+	want := fmt.Errorf("callback rejected message: %w", io.EOF)
+	reject := func(json.RawMessage) (json.RawMessage, error) { return nil, want }
+	for _, fromClient := range []bool{true, false} {
+		client, front := net.Pipe()
+		back, backend := net.Pipe()
+		sender, receiver := client, backend
+		var outgoing, incoming proxy.Transform
+		if fromClient {
+			outgoing = reject
+		} else {
+			incoming = reject
+			sender, receiver = backend, client
+		}
+		b := proxy.NewWithTransforms(front, back, outgoing, incoming)
+		done := make(chan error, 1)
+		go func() { done <- b.RunConns(t.Context(), front, back) }()
+		if err := receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := dap.WriteBaseMessage(sender, []byte(`{"type":"event","event":"custom","seq":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := receiver.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("rejected frame: read %d bytes, err = %v", n, err)
+		}
+		if err := <-done; !errors.Is(err, want) {
+			t.Fatalf("RunConns = %v, want %v", err, want)
+		}
+		_ = client.Close()
+		_ = backend.Close()
+	}
+}
+
+func TestInvalidTransformOutput(t *testing.T) {
+	for _, invalid := range [][]byte{nil, []byte(" null"), []byte("{"), make([]byte, 16*1024*1024+1)} {
+		client, front := net.Pipe()
+		back, backend := net.Pipe()
+		b := proxy.NewWithTransforms(front, back,
+			func(json.RawMessage) (json.RawMessage, error) { return invalid, nil }, nil)
+		done := make(chan error, 1)
+		go func() { done <- b.RunConns(t.Context(), front, back) }()
+		if err := dap.WriteBaseMessage(client, []byte(`{"type":"request","seq":1,"command":"initialize"}`)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected invalid transform output to stop the session")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("bridge did not shut down")
+		}
+		_ = client.Close()
+		_ = backend.Close()
+	}
+}
