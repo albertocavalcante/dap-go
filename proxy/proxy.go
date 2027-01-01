@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,8 @@ var ErrStartupQueueFull = errors.New("proxy startup event queue is full")
 // Bridge forwards raw DAP JSON frames between a client and a backend without
 // dropping unknown commands, custom events, or extension fields.
 type Bridge struct {
+	fromClient, fromBackend Transform
+
 	clientMu     sync.Mutex
 	clientW      io.Writer
 	backendMu    sync.Mutex
@@ -53,6 +56,47 @@ func New(clientW, backendW io.Writer) *Bridge {
 		backendW:    backendW,
 		reverseReqs: make(map[int]int),
 	}
+}
+
+// Transform inspects one complete DAP message, without its framing header.
+// Return the input to forward it unchanged, a replacement JSON object to
+// rewrite it, or an error to stop the bridge without forwarding the message.
+// Preserve the message type and sequence IDs for request correlation.
+type Transform func(json.RawMessage) (json.RawMessage, error)
+
+// NewWithTransforms is like New but processes messages before sequence
+// translation. A nil transform passes messages through. Calls are serial
+// within each direction but may overlap across directions. Callbacks must
+// return promptly and synchronize shared state. Events injected through
+// SendClientEvent bypass both transforms.
+func NewWithTransforms(clientW, backendW io.Writer, fromClient, fromBackend Transform) *Bridge {
+	b := New(clientW, backendW)
+	b.fromClient = fromClient
+	b.fromBackend = fromBackend
+	return b
+}
+
+// Keep errors from callbacks distinct from a normal transport EOF.
+type transformError struct{ cause error }
+
+func (e *transformError) Error() string { return "transform DAP message: " + e.cause.Error() }
+func (e *transformError) Unwrap() error { return e.cause }
+
+func (t Transform) apply(raw []byte) ([]byte, error) {
+	if t == nil {
+		return raw, nil
+	}
+	out, err := t(raw)
+	if err != nil {
+		return nil, &transformError{err}
+	}
+	if len(out) > maxFrameBytes {
+		return nil, fmt.Errorf("transformed DAP message exceeds %d bytes", maxFrameBytes)
+	}
+	if msg := bytes.TrimSpace(out); len(msg) == 0 || msg[0] != '{' {
+		return nil, errors.New("transform must return a DAP message object")
+	}
+	return out, nil
 }
 
 // SendClientEvent safely interleaves a DAP event to the client stream. Events
@@ -198,6 +242,10 @@ func (b *Bridge) pumpClientToBackend(r io.Reader) error {
 		if err != nil {
 			return err
 		}
+		raw, err = b.fromClient.apply(raw)
+		if err != nil {
+			return err
+		}
 		rewritten, err := b.translateClientFrame(raw)
 		if err != nil {
 			return err
@@ -215,6 +263,10 @@ func (b *Bridge) pumpBackendToClient(r io.Reader) error {
 	br := bufio.NewReader(r)
 	for {
 		raw, err := readRawFrame(br)
+		if err != nil {
+			return err
+		}
+		raw, err = b.fromBackend.apply(raw)
 		if err != nil {
 			return err
 		}
@@ -339,6 +391,10 @@ func parseJSONInt(raw json.RawMessage) int {
 }
 
 func isBenignClose(err error) bool {
+	var failure *transformError
+	if errors.As(err, &failure) {
+		return false
+	}
 	return errors.Is(err, io.EOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, io.ErrClosedPipe) ||
